@@ -8,7 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 const storedWorkflow = "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata: {name: sample, namespace: argo}\nspec:\n  entrypoint: main\n  templates:\n    - name: main\n      container: {image: alpine}\n"

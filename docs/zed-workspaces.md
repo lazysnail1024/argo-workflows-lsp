@@ -284,7 +284,7 @@ host session.
 The adapter pins
 [`zed_extension_api` 0.7.0](https://docs.rs/zed_extension_api/0.7.0/zed_extension_api/trait.Extension.html)
 and currently implements command selection and workspace configuration in
-[adapter.rs](../editors/zed/src/adapter.rs). The inspected public trait and pinned
+[`zed-argo-workflows` adapter.rs](https://github.com/lazysnail1024/zed-argo-workflows/blob/main/src/adapter.rs). The inspected public trait and pinned
 [host extension manifest](https://github.com/zed-industries/zed/blob/e8bc16acee5ae1937600d571d441c4b5d7b0d288/crates/extension/src/extension_manifest.rs#L250)
 do not expose a visible-root sharing declaration. The host commit's
 [Rust API source](https://github.com/zed-industries/zed/blob/e8bc16acee5ae1937600d571d441c4b5d7b0d288/crates/extension_api/src/extension_api.rs)

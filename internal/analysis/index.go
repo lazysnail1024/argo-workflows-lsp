@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // FileSummary is the persistent part of one successful parse. It owns no source

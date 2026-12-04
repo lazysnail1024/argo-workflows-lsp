@@ -8,10 +8,8 @@
 | 入口 | 执行范围与汇总 |
 | --- | --- |
 | [native.yml](../.github/workflows/native.yml) | 五平台 Go 构建和实际执行，Linux race、语义、资源与 mutation；完整原生分发及 `Acceptance gate`。 |
-| [zed.yml](../.github/workflows/zed.yml) | 三操作系统 Rust 安装器、Linux/Windows WASI runtime、独立 WASM/package 与隔离控制；`Zed acceptance gate`。 |
-| [zed-install.yml](../.github/workflows/zed-install.yml) | 三操作系统使用固定已发布 adapter `0.0.1-alpha.4` 和其原生 pin `0.0.1-alpha.3` 做文件系统安装、替换、回滚及拒绝控制；`Installer acceptance gate`。 |
-| [zed-released-install.yml](../.github/workflows/zed-released-install.yml) | 在同仓库 adapter 发布 workflow 完成后核对实际发布 commit、tag、版本和资产，在三操作系统安装该精确版本；`Published installation aggregate`。 |
-| [release.yml](../.github/workflows/release.yml)、[zed-release.yml](../.github/workflows/zed-release.yml) | 精确源码和独立版本的发布门禁、不可变 tag 与资产发布；详见 [分发](distribution.md)。 |
+| [release.yml](../.github/workflows/release.yml) | Native release gate, immutable `v<VERSION>` tag, and platform asset publication; see [distribution](distribution.md). |
+| Zed extension CI | Maintained independently in [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows) (`.github/workflows/ci.yml`, `release.yml`, and `released-install.yml`). |
 
 固定发布包的回归 fixture 与本次实际发布后的验收是不同入口。后者仅在上游成功且身份匹配时
 执行安装；上游失败、跳过安装或证据缺失均不能成为发布验收通过。以上安装入口不启动 Zed GUI。

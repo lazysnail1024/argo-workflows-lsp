@@ -8,15 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/fileuri"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/fileuri"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/helmsource"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/helmsource"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // RenderCommand executes the same bounded explicit CLI operation used outside

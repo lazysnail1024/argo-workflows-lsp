@@ -126,35 +126,14 @@ schema walker. See [module and dependency boundaries](docs/architecture.md).
 
 ## Zed adapter
 
-The independent Rust crate, extension manifest, installers, snippets and package
-scripts live in [editors/zed](editors/zed). With Rust installed through rustup,
-run from that directory:
-
-```sh
-cargo test --locked
-cargo build --locked --release --target wasm32-wasip2
-```
-
-The directory's `rust-toolchain.toml` pins the toolchain and target. Select
-`editors/zed` in Zed's **Install Dev Extension** action. That builds the adapter;
-its `native-server-version` still selects a released Go server. To exercise local
-Go changes, build the native executable and configure an absolute
+The standalone Rust crate, extension manifest, installers, snippets, WASI
+runtime tests, and packaging workflows live in the separate
+[`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows)
+repository. Its `native-server-version` pins a published release from
+`lazysnail1024/argo-workflows-lsp`. To test local Go server changes in Zed,
+build `argo-workflows-ls` here and configure an absolute
 `lsp.argo-workflows-ls.settings.serverPath` as shown in the
 [configuration reference](docs/configuration.md).
-
-Installer changes require the production WASI runtime boundary as well as Rust
-Host tests. From `editors/zed`, on Linux amd64 or Windows amd64, use new output
-directories:
-
-```sh
-python3 tests/cache_runtime_e2e.py --output ../../artifacts/zed-cache-runtime
-python3 tests/ablate_distribution.py --output ../../artifacts/zed-distribution-ablation
-```
-
-These consumers verify downloaded Wasmtime and native release assets, execute
-real native identity probes, and exercise controlled Windows file handles. They
-need network access to their pinned assets and do not start a Zed GUI. Publish
-and verify a native release before validating a new adapter pin against it.
 
 ## Choosing validation
 

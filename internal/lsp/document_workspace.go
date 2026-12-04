@@ -3,7 +3,7 @@ package lsp
 import (
 	"fmt"
 
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // documentWorkspace reacquires the selected input for a document, including

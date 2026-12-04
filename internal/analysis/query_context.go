@@ -3,7 +3,7 @@ package analysis
 import (
 	"context"
 	"errors"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"strconv"
 	"strings"
 
@@ -11,8 +11,8 @@ import (
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlvalue"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/assets"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/assets"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 

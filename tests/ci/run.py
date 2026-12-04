@@ -494,7 +494,7 @@ def build(args):
         expected_go = "go" + next(line.split()[1] for line in (ROOT / "go.mod").read_text().splitlines() if line.startswith("go "))
         if json.loads(metadata["goEnvironment"])["GOVERSION"] != expected_go:
             raise ValueError("release build requires the pinned Go toolchain")
-        module = "github.com/lazysnail1024/zed-argo-workflows/internal/buildinfo"
+        module = "github.com/lazysnail1024/argo-workflows-lsp/internal/buildinfo"
         linker_flags = f"-X {module}.ServerVersion={release_version} -X {module}.SourceCommit={metadata['sourceCommit']} -X {module}.Dirty=false -X {module}.BuildMode=release"
     if windows:
         linker_flags += ' -linkmode=external -extldflags "-static -Wl,-Map,workflows-native-link.map"'

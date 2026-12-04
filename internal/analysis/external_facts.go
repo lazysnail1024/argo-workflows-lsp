@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 )
 
 // ExternalFacts retains completed per-resource reference checks. Keys include

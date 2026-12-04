@@ -1,7 +1,7 @@
 package analysis
 
 import (
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
 	"strconv"
 	"strings"
 )

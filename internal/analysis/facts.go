@@ -3,10 +3,10 @@ package analysis
 import (
 	"context"
 	"encoding/json"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // Facts is one detached immutable handoff of existing parse/projection data.

@@ -10,7 +10,7 @@ import (
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
 )
 
 func symbolCatalog() *catalog {

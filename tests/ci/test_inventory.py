@@ -9,11 +9,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def first_party_tests():
     paths = set((ROOT / 'tests').rglob('*.py'))
-    paths.update((ROOT / 'editors/zed/tests').glob('*.py'))
     for directory in ('cmd', 'compat', 'internal'):
         paths.update((ROOT / directory).rglob('*_test.go'))
-    paths.update(path for path in (ROOT / 'editors/zed/src').rglob('*.rs')
-                 if '#[test]' in path.read_text(encoding='utf-8'))
     return {path.relative_to(ROOT).as_posix() for path in paths}
 
 

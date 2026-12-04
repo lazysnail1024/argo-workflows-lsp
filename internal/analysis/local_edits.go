@@ -8,7 +8,7 @@ import (
 	"sort"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/edit"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // SafeLocalPlan proves that an edit cannot affect another resource. Each side

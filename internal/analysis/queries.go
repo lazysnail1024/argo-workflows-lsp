@@ -5,14 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/schemaquery"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
