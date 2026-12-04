@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/schemaquery"
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 

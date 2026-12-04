@@ -11,9 +11,9 @@ import (
 	"sort"
 	"time"
 
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 )
 
 type queuedRequest struct {

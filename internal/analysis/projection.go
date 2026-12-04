@@ -3,12 +3,12 @@ package analysis
 import (
 	"context"
 	"errors"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlvalue"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
 )
 
 func location(root yamlview.Node, path []string) (yamlview.Node, string) {

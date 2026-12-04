@@ -1,8 +1,9 @@
 # 当前实现
 
-本文描述当前仓库源码。原生服务的 [VERSION](../VERSION)、adapter 的
-[extension.toml](../editors/zed/extension.toml) 和它选择的
-[native-server-version](../editors/zed/native-server-version)分别管理版本。
+This repository contains the native Go language server ([VERSION](../VERSION)).
+The standalone Zed extension (`extension.toml`, `native-server-version`, and
+adapter CI) lives in
+[`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows).
 当前版本与 pin 统一见 [分发版本表](distribution.md#independent-versions)。修改 main 上的源码
 不会更新已发布的同名二进制；运行身份应以 `version --json` 的 `sourceCommit`、
 `toolkitVersion`、`catalogHash` 为准。
@@ -360,8 +361,7 @@ parser 调用入口另外发出一次 `parse-start`，包含请求身份、解�
 | schema 生产 | [collect-catalog.py](../scripts/collect-catalog.py) 收集固定 upstream commit；[normalize-schemas.py](../scripts/normalize-schemas.py) 规范化、结构约束和内容去重；运行时只读取嵌入产物 |
 | Go vendor | [vendor-native.py](../scripts/vendor-native.py) 恢复原生 parser 源码并验证 Expr/JSON Schema 补丁 hash；合同和 notice 随产物保留 |
 | 原生交付 | [release.py](../scripts/release.py)、[package-native.py](../scripts/package-native.py) 产生可独立运行的原生包、身份与校验记录；[native.yml](../.github/workflows/native.yml) 验收，[release.yml](../.github/workflows/release.yml) 发布 |
-| Zed 入口 | [adapter.rs](../editors/zed/src/adapter.rs) 转发设置并启动 `serve --stdio`；[distribution.rs](../editors/zed/src/distribution.rs) 选择显式路径→PATH→固定 release，管理下载和缓存；[identity.rs](../editors/zed/src/identity.rs) 校验协议及 release 身份 |
-| Zed 交付 | 独立 Cargo crate、WASI 组件、包脚本及 [zed.yml](../.github/workflows/zed.yml)/[zed-release.yml](../.github/workflows/zed-release.yml)；不构建 Go，也不包含领域分析或 schema |
+| Zed extension | Maintained separately in [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows) (`src/adapter.rs`, `src/distribution.rs`, `src/identity.rs`, standalone Cargo crate, WASI component, and `.github/workflows/ci.yml` / `release.yml`); does not build Go or embed domain analysis or schemas. |
 
 原生构建不 import Rust/Zed 或读取 adapter 版本；adapter native pin 可以来自另一个原生源码 commit。
 安装器在最终 `.gen2-*` 目录完成 hash 和 identity 验证后创建 `.complete/`，执行过的 EXE 不再被移动。

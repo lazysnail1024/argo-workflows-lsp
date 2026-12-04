@@ -11,8 +11,8 @@ import (
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	shared "github.com/lazysnail1024/k8s-crd-toolkit/workspace"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // catalogSnapshot binds the bytes to the input identity at publication. An

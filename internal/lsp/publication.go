@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/helmsource"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/helmsource"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // Run on the background snapshot, before any workspace acquisition. Unknown

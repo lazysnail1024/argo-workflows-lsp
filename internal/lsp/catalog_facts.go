@@ -1,6 +1,6 @@
 package lsp
 
-import "github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
+import "github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
 
 // Retention uses the same proof fence as result publication. Recheck while
 // holding the catalog lock so an older worker cannot replace a newer entry

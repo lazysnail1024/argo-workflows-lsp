@@ -1,4 +1,4 @@
-module github.com/lazysnail1024/zed-argo-workflows
+module github.com/lazysnail1024/argo-workflows-lsp
 
 go 1.27.3
 

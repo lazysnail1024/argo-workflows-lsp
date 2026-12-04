@@ -6,7 +6,7 @@ import (
 	"fmt"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 // Refusal is produced by the guard which withholds an operation. Codes are

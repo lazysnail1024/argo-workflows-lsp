@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/fileuri"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/fileuri"
 )
 
 func TestDescribeDoesNotAcquireResourceDirectory(t *testing.T) {

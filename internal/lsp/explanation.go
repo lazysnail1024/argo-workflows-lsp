@@ -11,10 +11,10 @@ import (
 	"github.com/lazysnail1024/k8s-crd-toolkit/edit"
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/helmsource"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/helmsource"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 const explainCommand = "argo-workflows.explainAnalysis"

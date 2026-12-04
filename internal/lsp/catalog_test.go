@@ -15,8 +15,8 @@ import (
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	shared "github.com/lazysnail1024/k8s-crd-toolkit/workspace"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/fileuri"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/fileuri"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 func TestCatalogClosedDocumentWaitsOnlyForMetadata(t *testing.T) {

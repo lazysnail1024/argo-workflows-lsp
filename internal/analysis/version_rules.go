@@ -4,7 +4,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
 )
 
 // These are the predicates used by real local/external decisions. Candidate

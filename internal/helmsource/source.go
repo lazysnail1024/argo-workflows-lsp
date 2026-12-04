@@ -6,7 +6,7 @@ import (
 	"context"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"strings"
 )
 

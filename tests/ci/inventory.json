@@ -380,76 +380,11 @@
       ]
     },
     {
-      "name": "zed-native-installer",
-      "role": "unit",
-      "gate": "Linux/macOS/Windows Rust tests",
-      "via": [
-        ".github/workflows/zed.yml"
-      ],
-      "contract": "Injected host boundary: checksum/identity/cache/rollback protocol, each negative condition independent.",
-      "files": [
-        "editors/zed/src/distribution/tests.rs"
-      ]
-    },
-    {
-      "name": "zed-wasi-runtime",
-      "role": "consumer",
-      "gate": "Linux/Windows real WASI runtime",
-      "via": [
-        ".github/workflows/zed.yml"
-      ],
-      "contract": "Actual guest installer and native probe with controlled HTTP/cache/Windows-handle behavior.",
-      "files": [
-        "editors/zed/src/distribution/tests/runtime.rs",
-        "editors/zed/tests/cache_runtime_e2e.py"
-      ]
-    },
-    {
-      "name": "zed-package",
-      "role": "consumer",
-      "gate": "Linux adapter package and negative controls",
-      "via": [
-        ".github/workflows/zed.yml"
-      ],
-      "contract": "Actual packaged WASM/source/legal inventory and targeted independent distribution failures.",
-      "files": [
-        "editors/zed/tests/package_e2e.py",
-        "editors/zed/tests/ablate_distribution.py"
-      ]
-    },
-    {
-      "name": "zed-filesystem-install",
-      "role": "consumer",
-      "gate": "three-OS published release installer",
-      "via": [
-        ".github/workflows/zed-install.yml"
-      ],
-      "contract": "Pinned published alpha.4 release installation, upgrade, rollback and filesystem integrity; distinct from candidate GUI validation.",
-      "files": [
-        "editors/zed/tests/install_e2e.py"
-      ]
-    },
-    {
-      "name": "shipped-snippets",
-      "role": "consumer",
-      "gate": "Linux native shipped-content negative control",
-      "via": [
-        ".github/workflows/native.yml"
-      ],
-      "contract": "Expand exact shipped snippet bytes into actual CLI resources, then remove only Workflow spec and require that sole snippet to fail.",
-      "files": [
-        "editors/zed/tests/snippets_e2e.py",
-        "editors/zed/tests/ablate_snippets.py"
-      ]
-    },
-    {
       "name": "acceptance-ledger",
       "role": "driver",
-      "gate": "native and adapter acceptance ledgers",
+      "gate": "native acceptance ledger",
       "via": [
-        ".github/workflows/native.yml",
-        ".github/workflows/zed.yml",
-        ".github/workflows/zed-install.yml"
+        ".github/workflows/native.yml"
       ],
       "contract": "Same-run source, producer, selected lanes and actual report bytes; fail closed on missing evidence.",
       "files": [
@@ -490,18 +425,6 @@
         "tests/e2e/support/audit_proxy.py",
         "tests/e2e/session_e2e.py",
         "tests/e2e/support/windows_job.py"
-      ]
-    },
-    {
-      "name": "published-install-identity",
-      "role": "driver",
-      "gate": "published file installation",
-      "via": [
-        ".github/workflows/zed-released-install.yml"
-      ],
-      "contract": "Trusted publication source and exact released tag, assets and installed manifest.",
-      "files": [
-        "editors/zed/tests/released_identity.py"
       ]
     }
   ]

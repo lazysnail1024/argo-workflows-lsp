@@ -19,9 +19,9 @@ Windows 不允许删除共享的句柄可以同时阻止移动和清理。确认
 **防回归。** 原 Rust `FakeHost` 不执行下载的 EXE，因而 Windows runner 通过也不能覆盖真实句柄行为。
 现在同时检查原生 Rust 协议测试与 WASI 运行时：固定路径、未完成目录、并发安装、旧缓存和
 受控 Windows 禁止删除句柄；后者仍不代表真实 Zed GUI 或原用户的句柄来源。
-[安装器](../editors/zed/src/distribution.rs)、
-[运行时消费测试](../editors/zed/tests/cache_runtime_e2e.py)、
-[负向对照](../editors/zed/tests/ablate_distribution.py)
+[`zed-argo-workflows` installer](https://github.com/lazysnail1024/zed-argo-workflows/blob/main/src/distribution.rs),
+[WASI runtime test](https://github.com/lazysnail1024/zed-argo-workflows/blob/main/tests/cache_runtime_e2e.py),
+[distribution ablation](https://github.com/lazysnail1024/zed-argo-workflows/blob/main/tests/ablate_distribution.py).
 
 ## 2. 普通 YAML 被报成 Workflow 分析超时
 

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/lazysnail1024/zed-argo-workflows/compat"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/worktrace"
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 )
 
 // Describe resolves configuration and all configured targets without enumerating

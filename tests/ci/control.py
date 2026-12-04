@@ -17,20 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = ['linux/amd64', 'linux/arm64', 'darwin/amd64', 'darwin/arm64', 'windows/amd64']
 LANES = {
  'native': [*['native-'+p.replace('/','-') for p in PLATFORMS], *['extended-'+str(n) for n in range(3)], *['resources-'+n for n in ['adversarial','load','index','queries']], *['mutations-'+n for n in ['core','audit','contracts','legacy','resources']]],
- 'zed': ['rust-ubuntu-24.04','rust-macos-15','rust-windows-2025','package'],
- 'install': ['install-ubuntu-24.04','install-macos-15','install-windows-2025'],
 }
-JOBS={'native':['prepare','ordinary','native','extended','resources','mutations','candidate'], 'zed':['rust','package'], 'install':['install']}
-
-INSTALL_CASES = {
- 'online-real-release':True, 'no-backup-rollback-refused':False,
- 'idempotent-reinstall':True, 'upgrade-and-retain-backup':True,
- 'explicit-rollback':True, 'rollback-is-reversible':True,
- 'reject-mismatched-checksum':False, 'reject-corrupt-download':False,
- 'reject-invalid-zip-even-when-hash-matches':False,
- 'reject-wrong-adapter-identity':False, 'recover-after-activation-failure':False,
- 'repair-after-failure':True, 'recover-missing-active-directory':True,
-}
+JOBS={'native':['prepare','ordinary','native','extended','resources','mutations','candidate']}
 
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 _HEAD_CACHE={}
@@ -43,7 +31,7 @@ def _head_sha():
 def save(path,value):
  path=Path(path);path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes((json.dumps(value,indent=2,sort_keys=True)+'\n').encode('utf-8'))
 def identity():
- return {'repository':os.environ.get('GITHUB_REPOSITORY','lazysnail1024/zed-argo-workflows'), 'testedSHA':_head_sha(), 'runID':os.environ.get('GITHUB_RUN_ID','local'), 'attempt':os.environ.get('GITHUB_RUN_ATTEMPT','1')}
+ return {'repository':os.environ.get('GITHUB_REPOSITORY','lazysnail1024/argo-workflows-lsp'), 'testedSHA':_head_sha(), 'runID':os.environ.get('GITHUB_RUN_ID','local'), 'attempt':os.environ.get('GITHUB_RUN_ATTEMPT','1')}
 def require(ok,message):
  if not ok: raise ValueError(message)
 def plan(workflow):
@@ -76,25 +64,6 @@ def validate_evidence(workflow,lane,evidence):
  if workflow=='native':
   import evidence as original_evidence
   original_evidence.native(lane,evidence)
- if workflow=='install':
-  report=json.loads((evidence/'report.json').read_text())
-  require(report.get('passed') is True and report.get('installerDefaultsMatchSource') is True and len(report.get('cases',[]))>=10,'incomplete file-install report')
-  require(report.get('executionIdentity')==identity(),'stale original installer execution')
-  require(report.get('testSha256')==sha(ROOT/'editors/zed/tests/install_e2e.py'),'installer test source mismatch')
-  installer=ROOT/'editors/zed'/('install.ps1' if lane.endswith('windows-2025') else 'install.sh')
-  require(report.get('installerSha256')==sha(installer),'installer source mismatch')
-  expected=INSTALL_CASES.copy()
-  if lane.endswith('ubuntu-24.04'):expected['linux-home-default']=True
-  if lane.endswith('windows-2025'):expected['powershell-7-compatibility']=True
-  require(sorted(r['case'] for r in report['cases'])==sorted(expected),'missing or duplicate installer case')
-  require(all(r['expectedSuccess'] is expected[r['case']] and (r['exitCode']==0)==expected[r['case']] for r in report['cases']),'incorrect installer outcome')
- if workflow=='zed':
-  if lane.startswith('rust-'):
-   log=(evidence/'tests.log').read_text()
-   require(re.search(r'test result: ok\. [1-9][0-9]* passed; 0 failed',log) is not None,'missing successful installer tests')
-  else:
-   report=json.loads((evidence/'zed-adapter.json').read_text())
-   require(report.get('sourceCommit')==identity()['testedSHA'] and report.get('kind')=='zed-adapter','wrong candidate package identity')
 
 def generated_payload_path(relative):
  # Known compiler/interpreter scratch and recursive output copies are not

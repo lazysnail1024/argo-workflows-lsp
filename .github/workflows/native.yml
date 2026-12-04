@@ -218,9 +218,6 @@ jobs:
     - name: Prove native release works without any editor checkout
       if: matrix.platform == 'linux/amd64'
       run: python tests/native_isolation.py --output artifacts/ci/native-isolation
-    - name: Validate shipped snippet bytes and their single-fault negative control
-      if: matrix.platform == 'linux/amd64'
-      run: python editors/zed/tests/ablate_snippets.py artifacts/ci/build/argo-workflows-ls artifacts/ci/snippet-contract
     - name: Ablate version compatibility mechanisms against real consumers
       if: matrix.platform == 'linux/amd64'
       run: python tests/e2e/wf-multi-version-ablation.py artifacts/ci/build/argo-workflows-ls artifacts/ci/multi-version-ablation

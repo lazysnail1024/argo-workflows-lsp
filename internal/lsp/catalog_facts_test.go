@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/lazysnail1024/zed-argo-workflows/internal/analysis"
-	"github.com/lazysnail1024/zed-argo-workflows/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 )
 
 func assertCatalogFacts(t *testing.T, c *catalog, document workspace.Document, want bool) {

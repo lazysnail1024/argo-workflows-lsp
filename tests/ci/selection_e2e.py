@@ -7,10 +7,10 @@ def git(*args):return subprocess.check_output(['git',*args],cwd=repo,text=True).
 def write(p,s):p.parent.mkdir(parents=True,exist_ok=True);p.write_text(s)
 write(repo/'.gitignore','__pycache__/\n')
 for f in ['control.py','selection.py']:write(repo/'tests/ci'/f,(ROOT/'tests/ci'/f).read_text())
-for f in ['README.md','DEVELOPMENT.md','docs/distribution.md','code.go','tests/test.py','go.mod','editors/zed/snippets/yaml.json','.github/workflows/native.yml']:write(repo/f,'baseline\n')
+for f in ['README.md','DEVELOPMENT.md','docs/distribution.md','code.go','tests/test.py','go.mod','compat/catalog.lock.json','.github/workflows/native.yml']:write(repo/f,'baseline\n')
 git('init','-q');git('config','user.name','Selection behavior fixture');git('config','user.email','fixture@example.invalid');git('add','.');git('-c','commit.gpgsign=false','commit','-qm','Baseline');base=git('rev-parse','HEAD')
 cases=[('readme',['README.md'],'M','pull_request','docs'),('development',['DEVELOPMENT.md'],'M','pull_request','docs'),('both',['README.md','DEVELOPMENT.md'],'M','pull_request','docs'),('merge-readme',['README.md'],'M','pull_request','docs'),('bad-whitespace',['README.md'],'M','pull_request','docs')]
-for name,path in [('distribution','docs/distribution.md'),('code','code.go'),('tests','tests/test.py'),('dependency','go.mod'),('snippet','editors/zed/snippets/yaml.json'),('ci','.github/workflows/native.yml'),('unknown','unknown.txt')]:cases.append((name,[path],'M','pull_request','full'))
+for name,path in [('distribution','docs/distribution.md'),('code','code.go'),('tests','tests/test.py'),('dependency','go.mod'),('catalog','compat/catalog.lock.json'),('ci','.github/workflows/native.yml'),('unknown','unknown.txt')]:cases.append((name,[path],'M','pull_request','full'))
 cases += [('mixed',['README.md','code.go'],'M','pull_request','full'),('deleted',['README.md'],'D','pull_request','full'),('renamed',['README.md'],'R','pull_request','full'),('empty',[],'M','pull_request','full'),('main',['README.md'],'M','push','full'),('release',['README.md'],'M','release','full'),('dispatch',['README.md'],'M','workflow_dispatch','full'),('missing-base',['README.md'],'M','pull_request','full'),('stale-event-head',['README.md'],'M','pull_request','error')]
 cases += [('unicode-readme',['README.md'],'M','pull_request','docs'),('unicode-code',['code.go'],'M','pull_request','full')]
 def cli(label,args,env):
@@ -32,7 +32,7 @@ for name,paths,status,event,expected in cases:
  if name.startswith('unicode-'):payload['pull_request']['body']='\u5237\u65b0\u63d2\u4ef6\u6587\u6863'
  evt=out/(name+'-event.json');evt.write_bytes(json.dumps(payload,ensure_ascii=False).encode('utf-8'));env=os.environ|{'GITHUB_EVENT_PATH':str(evt),'GITHUB_EVENT_NAME':event,'GITHUB_SHA':head,'GITHUB_RUN_ID':'selection-e2e','GITHUB_RUN_ATTEMPT':'1'}
  if name.startswith('unicode-'):env.update(LC_ALL='C',PYTHONCOERCECLOCALE='0',PYTHONUTF8='1')
- for workflow in ['native','zed','install']:
+ for workflow in ['native']:
   label=name+'-'+workflow;plan=out/(label+'-plan.json');code=cli(label,['plan','--workflow',workflow,'--output',plan],env);value=json.loads(plan.read_text());rows.append({'case':label,'exitCode':code,'expectedSelection':expected,'actualSelection':value.get('selection'),'pass':code!=0 if expected=='error' else code==0 and value.get('selection')==expected})
   if name.startswith('unicode-'):
    # A UTF-8 event must produce the same plan under a non-UTF-8 host locale,

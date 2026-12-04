@@ -52,7 +52,7 @@ def verify(binary, manifest, expected_digest, version, platform):
  goenv=json.loads(row['goEnvironment']); current=json.loads(subprocess.check_output(['go','env','-json'],text=True))
  for key in ('GOOS','GOARCH','GOVERSION','CGO_ENABLED','CC','CGO_CFLAGS','CGO_CPPFLAGS','CGO_CXXFLAGS','CGO_FFLAGS','CGO_LDFLAGS'):
   require(goenv.get(key)==current.get(key),'compiler environment mismatch: '+key)
- module='github.com/lazysnail1024/zed-argo-workflows/internal/buildinfo'
+ module='github.com/lazysnail1024/argo-workflows-lsp/internal/buildinfo'
  flags=f"-X {module}.ServerVersion={version} -X {module}.SourceCommit={expected['testedSHA']} -X {module}.Dirty=false -X {module}.BuildMode=release"
  require(row.get('linkerFlags')==flags,'ordinary linker flags mismatch')
  producer_image=row.get('runnerImage',{});consumer_image={'os':os.environ.get('ImageOS','local'),'version':os.environ.get('ImageVersion','local')}
