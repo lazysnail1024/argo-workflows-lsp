@@ -13,6 +13,11 @@ import (
 )
 
 var enabled = os.Getenv("ARGO_WORKFLOWS_LS_TRACE") == "1"
+var activeTracers atomic.Int32
+
+func isActive() bool {
+	return enabled || activeTracers.Load() > 0
+}
 
 type Counter uint8
 
@@ -77,7 +82,7 @@ type key struct{}
 
 // A disabled counter returns before context lookup, allocation or clock access.
 func Add(ctx context.Context, counter Counter, amount int64) {
-	if !enabled || amount == 0 || ctx == nil {
+	if !isActive() || amount == 0 || ctx == nil {
 		return
 	}
 	if span, _ := ctx.Value(key{}).(*Span); span != nil {
@@ -89,7 +94,7 @@ func Parse(ctx context.Context, purpose Counter, bytes int) {
 	Add(ctx, ParseCalls, 1)
 	Add(ctx, ParseBytes, int64(bytes))
 	Add(ctx, purpose, 1)
-	if !enabled || ctx == nil {
+	if !isActive() || ctx == nil {
 		return
 	}
 	// Dispatch can be cancelled before any parser boundary is entered. Expose
@@ -109,7 +114,7 @@ func SchemaQuery(ctx context.Context, operation Counter) {
 }
 
 func Now(ctx context.Context) time.Time {
-	if !enabled || ctx == nil {
+	if !isActive() || ctx == nil {
 		return time.Time{}
 	}
 	if span, _ := ctx.Value(key{}).(*Span); span != nil {
@@ -144,6 +149,11 @@ func Writer(w io.Writer) io.Writer {
 	return &lockedWriter{w: w}
 }
 
+// LockedWriter synchronizes concurrent writes to w regardless of process env.
+func LockedWriter(w io.Writer) io.Writer {
+	return &lockedWriter{w: w}
+}
+
 type Tracer struct {
 	w        io.Writer
 	sequence atomic.Uint64
@@ -154,6 +164,18 @@ func New(w io.Writer) *Tracer {
 		return nil
 	}
 	return &Tracer{w: w}
+}
+
+// NewEnabled creates an active per-session tracer without mutating global env.
+func NewEnabled(w io.Writer) (*Tracer, func()) {
+	activeTracers.Add(1)
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			activeTracers.Add(-1)
+		})
+	}
+	return &Tracer{w: &lockedWriter{w: w}}, closeFn
 }
 
 type Span struct {

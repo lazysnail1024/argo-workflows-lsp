@@ -323,7 +323,7 @@ already performed and separate `cancelToReplyNanoseconds` from
 `cancelToReleaseNanoseconds`. A `delivered` outcome means the existing owner
 accepted and wrote the response, which can itself contain a refusal. Trace data
 does not grant input authority or relax an edit guard. Full definitions and
-validation limits are in [the architecture](architecture.md#实际工作观测).
+validation limits are in [the architecture](architecture.md#work-observability).
 
 ## Boundaries
 
