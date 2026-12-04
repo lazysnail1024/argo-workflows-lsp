@@ -135,7 +135,7 @@ func main() {
 		os.Exit(7)
 	default:
 		// sleep / version-sleep / help-sleep / deadline
-		deadline := time.Now().Add(120 * time.Second)
+		deadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(stopFile); err == nil {
 				break
@@ -147,7 +147,7 @@ func main() {
 }
 
 func runChildWorker(marker, stopFile string) {
-	deadline := time.Now().Add(120 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(stopFile); err == nil {
 			return

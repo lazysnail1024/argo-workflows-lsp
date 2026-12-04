@@ -265,6 +265,7 @@ func runCLISubprocess(t *testing.T, cwd string, envExtra []string, args ...strin
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, e2eBinary, args...)
+	cmd.WaitDelay = 2 * time.Second
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -388,6 +389,7 @@ func newInProcLSP(t *testing.T, roots []string, opts lspClientOpts) *lspClient {
 func newSubprocessLSP(t *testing.T, roots []string, opts lspClientOpts) *lspClient {
 	t.Helper()
 	cmd := exec.Command(e2eBinary, "serve", "--stdio")
+	cmd.WaitDelay = 2 * time.Second
 	env := os.Environ()
 	if opts.Trace {
 		env = append(env, "ARGO_WORKFLOWS_LS_TRACE=1")

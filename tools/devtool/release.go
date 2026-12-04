@@ -635,10 +635,9 @@ func cmdReleaseStage(args []string) error {
 	}
 	sort.Strings(names)
 	out, _ := canonicalCompactJSON(map[string]any{
-		"platform":            platform,
-		"version":             *versionFlag,
-		"files":               names,
-		"runtimeDependencies": rt,
+		"platform": platform,
+		"version":  *versionFlag,
+		"files":    names,
 	})
 	_, _ = os.Stdout.Write(out)
 	return nil

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os/exec"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -33,7 +34,13 @@ func startTool(cmd *exec.Cmd) (func(), error) {
 	if job == 0 {
 		return func() {}, fmt.Errorf("create process job: %w", err)
 	}
-	cleanup := func() { terminateJob.Call(job, 1); syscall.CloseHandle(syscall.Handle(job)) }
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			terminateJob.Call(job, 1)
+			syscall.CloseHandle(syscall.Handle(job))
+		})
+	}
 	limits := extendedJobLimit{}
 	limits.basic.flags = 0x2000
 	if ok, _, e := setJob.Call(job, 9, uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits)); ok == 0 {
@@ -44,10 +51,7 @@ func startTool(cmd *exec.Cmd) (func(), error) {
 	// explicit rights are TERMINATE, SET_QUOTA and SUSPEND_RESUME; no fallback.
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x4}
 	cmd.Cancel = func() error {
-		terminateJob.Call(job, 1)
-		if cmd.Process != nil {
-			return cmd.Process.Kill()
-		}
+		cleanup()
 		return nil
 	}
 	if e := cmd.Start(); e != nil {

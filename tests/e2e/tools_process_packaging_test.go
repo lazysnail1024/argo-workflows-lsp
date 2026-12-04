@@ -154,16 +154,14 @@ func stageToolHelper(t *testing.T, dir string, cfg map[string]string) string {
 		name += ".exe"
 	}
 	dst := filepath.Join(dir, name)
-	if err := os.Link(toolHelperBin, dst); err != nil {
-		raw, rerr := os.ReadFile(toolHelperBin)
-		if rerr != nil {
-			t.Fatalf("read toolhelper binary: %v", rerr)
-		}
-		if werr := os.WriteFile(dst, raw, 0o755); werr != nil {
-			t.Fatalf("copy toolhelper binary: %v", werr)
-		}
-		_ = os.Chmod(dst, 0o755)
+	raw, rerr := os.ReadFile(toolHelperBin)
+	if rerr != nil {
+		t.Fatalf("read toolhelper binary: %v", rerr)
 	}
+	if werr := os.WriteFile(dst, raw, 0o755); werr != nil {
+		t.Fatalf("copy toolhelper binary: %v", werr)
+	}
+	_ = os.Chmod(dst, 0o755)
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal helper config: %v", err)

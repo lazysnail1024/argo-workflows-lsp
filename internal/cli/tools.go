@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,22 +41,31 @@ type boundedOutput struct {
 	budget *outputBudget
 }
 
+func baseToolEnv(kubeconfig string) []string {
+	env := []string{"PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8", "KUBECONFIG=" + kubeconfig}
+	if runtime.GOOS == "windows" {
+		for _, key := range []string{"SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP"} {
+			if val := os.Getenv(key); val != "" {
+				env = append(env, key+"="+val)
+			}
+		}
+	}
+	return env
+}
+
 func (b *boundedOutput) Write(p []byte) (int, error) {
+	total := len(p)
 	b.budget.mu.Lock()
 	defer b.budget.mu.Unlock()
 	remaining := 10*1024*1024 - b.budget.bytes
-	n := len(p)
-	if n > remaining {
-		n = remaining
-	}
-	written, err := b.buffer.Write(p[:n])
-	b.budget.bytes += written
-	if n < len(p) {
+	if len(p) > remaining {
 		b.budget.overflow = true
+		p = p[:remaining]
 		b.budget.cancel()
-		return written, fmt.Errorf("combined command output exceeds 10 MiB")
 	}
-	return written, err
+	written, _ := b.buffer.Write(p)
+	b.budget.bytes += written
+	return total, nil
 }
 
 func toolRun(parent context.Context, path string, args, env []string) ([]byte, []byte, int, error) {
@@ -63,7 +73,7 @@ func toolRun(parent context.Context, path string, args, env []string) ([]byte, [
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = env
-	cmd.WaitDelay = 200 * time.Millisecond
+	cmd.WaitDelay = 500 * time.Millisecond
 	budget := &outputBudget{cancel: cancel}
 	stdout := boundedOutput{budget: budget}
 	stderr := boundedOutput{budget: budget}
@@ -356,7 +366,7 @@ func renderResolved(ctx context.Context, request workspace.RenderRequest, helm, 
 	if err := os.WriteFile(kubeconfig, []byte("apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n"), 0600); err != nil {
 		return fail(err)
 	}
-	env := []string{"PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8", "KUBECONFIG=" + kubeconfig, "HELM_PLUGINS=" + filepath.Join(temp, "plugins"), "HELM_CACHE_HOME=" + filepath.Join(temp, "cache"), "HELM_CONFIG_HOME=" + filepath.Join(temp, "config"), "HELM_DATA_HOME=" + filepath.Join(temp, "data")}
+	env := append(baseToolEnv(kubeconfig), "HELM_PLUGINS="+filepath.Join(temp, "plugins"), "HELM_CACHE_HOME="+filepath.Join(temp, "cache"), "HELM_CONFIG_HOME="+filepath.Join(temp, "config"), "HELM_DATA_HOME="+filepath.Join(temp, "data"))
 	versionOut, versionErr, versionCode, err := toolRun(ctx, helm, []string{"version", "--short"}, env)
 	rawStdout, rawStderr, rawExit = versionOut, versionErr, versionCode
 	toolVersion := strings.TrimSpace(string(versionOut))
@@ -533,7 +543,7 @@ func lintOfficialContext(ctx context.Context, args []string, outputWriter, error
 	if err := os.WriteFile(kubeconfig, []byte("apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n"), 0600); err != nil {
 		return fail(err)
 	}
-	env := []string{"PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8", "KUBECONFIG=" + kubeconfig}
+	env := baseToolEnv(kubeconfig)
 	versionOut, versionErr, versionCode, err := toolRun(ctx, *argo, []string{"version", "--short"}, env)
 	rawStdout, rawStderr, rawExit = versionOut, versionErr, versionCode
 	toolVersion := strings.TrimSpace(string(versionOut))
