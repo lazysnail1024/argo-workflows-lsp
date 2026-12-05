@@ -2,16 +2,16 @@
 
 ## Native language server
 
-Use the Go version in [go.mod](go.mod), Python 3 and a C compiler for the vendored
-Tree-sitter parser. CI pins Python and the compiler in
+Use the Go version in [go.mod](go.mod) and a C compiler for the vendored
+Tree-sitter parser. CI pins Go and the compiler in
 [the native workflow](.github/workflows/native.yml). Native dependencies are
-vendored; the Go service needs neither Rust nor an editor checkout.
+vendored; the Go service needs neither Python, Rust, nor an editor checkout.
 
 From the repository root:
 
 ```sh
 go build -mod=vendor -o build/argo-workflows-ls ./cmd/argo-workflows-ls
-go vet -mod=vendor ./...
+go vet -mod=vendor ./cmd/... ./internal/... ./tools/... ./tests/...
 ./build/argo-workflows-ls version --json
 ./build/argo-workflows-ls check --root tests/fixtures/schema --format json
 ```
@@ -23,7 +23,7 @@ A direct `go build` is a development build. Release builds additionally require 
 clean exact source commit and the root [VERSION](VERSION):
 
 ```sh
-python3 scripts/release.py version --source-commit "$(git rev-parse HEAD)"
+go run -mod=vendor ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"
 ```
 
 The source version, adapter version and adapter native pin are independent.
@@ -54,9 +54,10 @@ workloads; matching another product's pin is not an upgrade reason.
    proves compatibility with those consumers, not that they adopted the candidate.
 3. In an isolated consumer candidate, update `go.mod`, `go.sum`, the contract
    snapshot and all lock identities together. Regenerate vendor with
-   `GOWORK=off python3 scripts/vendor-native.py`. The script runs `go mod vendor`,
-   restores native parser sources, and verifies and reapplies the Expr formatter
-   and JSON Schema compiler patches. Plain `go mod vendor` is insufficient.
+   `GOWORK=off go run -mod=vendor ./tools/devtool vendor-native`. The tool runs
+   `go mod vendor`, restores native parser sources, and verifies and reapplies
+   the Expr formatter and JSON Schema compiler patches. Plain `go mod vendor` is
+   insufficient.
 4. Compare every vendored toolkit file with the pinned provider's corresponding
    runtime file, including C headers, and check that the expected vendor inventory
    was not truncated. Verify the contract SHA-256 against `contractFile` in the
@@ -68,22 +69,21 @@ workloads; matching another product's pin is not an upgrade reason.
    `GoModSum` with the module and `/go.mod` entries in `go.sum`. These Go `h1:`
    checksums are not raw archive SHA-256 values.
 5. Build the actual consumer with `GOWORK=off` and no `replace`, check the linked
-   dependency identity, then run the applicable real CLI/LSP consumers from
+   dependency identity, then run the Go unit/race and hybrid E2E suites from
    [CI](docs/CI.md): diagnostics, strict projection, cancellation/lifecycle,
-   editing refusal and final bytes, and memory/interactive workloads. Retain
+   editing refusal and final bytes, and catalog/compatibility coverage. Retain
    source and binary hashes, commands, tool versions, raw output and assertions.
    Commit module, vendor, contract and provenance changes together only when
    authorized. Consumer acceptance, adoption, native publication and real Zed
    acceptance remain separate evidence stages.
 
 To retrieve the exact module archive into a fresh cache for the identity check,
-run from the consumer root with the pinned Go toolchain installed:
+run from the consumer root with the pinned Go toolchain installed (reading
+`module` and `implementationVersion` from `contracts/toolkit.lock.json`):
 
 ```sh
-toolkit_module=$(python3 -c 'import json; print(json.load(open("contracts/toolkit.lock.json"))["module"])')
-toolkit_version=$(python3 -c 'import json; print(json.load(open("contracts/toolkit.lock.json"))["implementationVersion"])')
 toolkit_cache=$(mktemp -d)
-GOWORK=off GOMODCACHE="$toolkit_cache" go mod download -json "$toolkit_module@$toolkit_version"
+GOWORK=off GOMODCACHE="$toolkit_cache" go mod download -json "github.com/lazysnail1024/k8s-crd-toolkit@v0.0.1-alpha.2"
 ```
 
 Retain the returned JSON and hash the exact `Zip` path it reports. This fetch
@@ -110,13 +110,9 @@ vendor; install the pinned Go toolchain beforehand because toolchain acquisition
 is separate. This development build deliberately makes no release source-commit
 claim. Build success and an identity probe do not establish behavioral acceptance.
 
-The existing [build identity helper](tests/ci/build_identity.py) records input and
-vendor digests in CI producer receipts; [CI](docs/CI.md) describes
-its stricter release import checks. It does not reconstruct the provider runtime
-snapshot or download and hash the pinned Go module ZIP. Perform those checks at
-upgrade time rather than treating matching receipt inputs as dependency adoption
-proof. Patch provenance and verification requirements remain in
-[VENDORED_PATCHES.md](docs/VENDORED_PATCHES.md).
+Release builds and packaging verification run through `tools/devtool` as
+described in [CI](docs/CI.md). Patch provenance and verification requirements
+remain in [VENDORED_PATCHES.md](docs/VENDORED_PATCHES.md).
 
 The toolkit provides strict YAML values, bounded alias/merge expansion, source
 coordinates, schema graph queries and indexing primitives. Workflows owns GVKs,
@@ -137,34 +133,28 @@ build `argo-workflows-ls` here and configure an absolute
 
 ## Choosing validation
 
-Use the existing real-process consumers for the behavior being changed. The
-[CI reference](docs/CI.md) is the single inventory of workflows, suite commands,
-resource constraints, source-bound receipts, mutation rules and evidence limits.
-The machine-readable routing inventory is
-[tests/ci/inventory.json](tests/ci/inventory.json); update it when adding, deleting
-or renaming a test entry point.
+Use the pure-Go internal tests and hybrid E2E suite in [tests/e2e](tests/e2e)
+for the behavior being changed. The [CI reference](docs/CI.md) documents the
+workflows, `tools/devtool` commands, verification gates, and JSON E2E report
+format.
 
-- Domain or editing changes: run the matching CLI/stdio consumer and verify exact
-  diagnostics, ranges and final edited bytes, including refusal cases.
+- Domain or editing changes: run `go test -mod=vendor -v ./tests/e2e/...` and
+  verify exact diagnostics, ranges, final edited bytes, and refusal cases.
 - YAML/schema changes: keep real upstream CRD checks separate from synthetic
-  schema queries; run the applicable shared-projection and schema consumers.
-- Index/lifecycle changes: check stale input rejection, open-buffer authority,
-  cancellation, complete scope recovery and the relevant resource suite.
-- Installer/package changes: run Rust tests, WASI/cache controls and package or
-  filesystem installation acceptance at their respective boundaries.
+  schema queries; run the schema query and catalog tests in `tests/e2e`.
+- Index/lifecycle changes: run `go test -mod=vendor -race ./internal/...` and
+  the LSP lifecycle E2E tests covering open-buffer authority, cancellation,
+  and configuration revalidation.
+- Packaging/release changes: run `tools/devtool native-build`,
+  `tools/devtool release-stage`, and `TestNativeBuildPackageAndRelease`.
 - Catalog updates: follow [the catalog update procedure](docs/multi-version-support.md)
   and retain upstream commit IDs, content hashes and the complete version matrix.
-
-Every consumer uses a fresh output directory. Mutations need a passing baseline,
-a successful mutant build, the full expected case/assertion set and the named
-behavioral failure; compilation errors, crashes, missing reports and timeouts do
-not prove detection. Preserve source and binary identities with failure output.
 
 ## Maintaining documentation
 
 Keep [docs/README.md](docs/README.md) as the navigation entry. Document implemented
 behavior in usage, architecture, CI or distribution pages; record durable
-problem–cause–fix–regression lessons in
+problem-cause-fix-regression lessons in
 [lessons-learned.md](docs/lessons-learned.md). Remove superseded plans, audit
 snapshots and progress reports after their useful facts enter those pages.
 Do not duplicate current versions or full test inventories in several documents.
@@ -172,7 +162,5 @@ Do not duplicate current versions or full test inventories in several documents.
 The toolkit contract and [native release body](docs/native-release-notes.md) are
 machine-consumed inputs and retain their paths. A contract change requires its
 identity update; a release body belongs to the corresponding release version.
-Documentation-only CI selection is deliberately narrow: only modifications to
-`README.md` and/or `DEVELOPMENT.md` qualify. Changes under `docs/`, deletions,
-renames or mixed changes run the full configured plan. See [CI](docs/CI.md) for
-selection and required-gate semantics.
+Every PR runs the full five-platform native workflow and `Acceptance gate`; see
+[CI](docs/CI.md).

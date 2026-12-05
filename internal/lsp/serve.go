@@ -39,21 +39,48 @@ type workerResult struct {
 	trace       *worktrace.Span
 }
 
+// Options configures an LSP server session.
+type Options struct {
+	Render    RenderCommand
+	Trace     bool
+	InProcess bool
+}
+
 // Serve owns mutable state and all transport writes. One local query, one heavy
 // request and one background publication worker run on immutable snapshots.
 // Publication is accepted per URI, so a later timeout cannot discard progress.
 func Serve(in io.Reader, out, log io.Writer, render ...RenderCommand) int {
-	// Leave room for native YAML parsing, embedded mappings and the client.
-	// This controls Go's heap headroom, not RSS or the explicit input limits.
-	previousLimit := debug.SetMemoryLimit(-1)
-	if previousLimit > 288*1024*1024 {
-		debug.SetMemoryLimit(288 * 1024 * 1024)
-		defer debug.SetMemoryLimit(previousLimit)
-	}
-	log = worktrace.Writer(log)
-	s := session{out: out, log: log, tracer: worktrace.New(log), buffers: map[string]buffer{}, actions: map[string]pendingAction{}, pending: map[string]bool{}}
+	opts := Options{}
 	if len(render) > 0 {
-		s.render = render[0]
+		opts.Render = render[0]
+	}
+	return ServeWithOptions(in, out, log, opts)
+}
+
+// ServeWithOptions runs the LSP server with explicit session options.
+func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
+	if !opts.InProcess {
+		// Leave room for native YAML parsing, embedded mappings and the client.
+		// This controls Go's heap headroom, not RSS or the explicit input limits.
+		previousLimit := debug.SetMemoryLimit(-1)
+		if previousLimit > 288*1024*1024 {
+			debug.SetMemoryLimit(288 * 1024 * 1024)
+			defer debug.SetMemoryLimit(previousLimit)
+		}
+	}
+	var tracer *worktrace.Tracer
+	if opts.Trace {
+		log = worktrace.LockedWriter(log)
+		var closeTrace func()
+		tracer, closeTrace = worktrace.NewEnabled(log)
+		defer closeTrace()
+	} else {
+		log = worktrace.Writer(log)
+		tracer = worktrace.New(log)
+	}
+	s := session{out: out, log: log, tracer: tracer, buffers: map[string]buffer{}, actions: map[string]pendingAction{}, pending: map[string]bool{}}
+	if opts.Render != nil {
+		s.render = opts.Render
 	}
 	var err error
 	s.catalog, err = newCatalog(s.tracer)

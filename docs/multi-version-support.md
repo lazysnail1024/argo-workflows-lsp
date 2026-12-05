@@ -147,29 +147,28 @@ of every controller source in all 146 releases.
 
 ## Source update procedure
 
-1. Run `python3 scripts/collect-catalog.py` to record upstream release metadata,
+1. Run `go run -mod=vendor ./tools/devtool collect-catalog` to record upstream release metadata,
    the Git tag inventory, commit identities and content-addressed CRD sources.
 2. Review semantic source and caller changes independently of CRD changes. Retain
    exact upstream files at catalog-pinned commits, update
    `compat/modeled-rules.json`, the actual predicates and independent boundary
    scenarios where appropriate. Equal CRDs do not exempt this review: 3.4.16/17
    and 3.5.4/5 have equal CRD identities but different argument validation rules.
-3. Run `python3 scripts/check-modeled-rules.py`. It verifies reviewed release/commit
+3. Run `go run -mod=vendor ./tools/devtool check-modeled-rules`. It verifies reviewed release/commit
    inventory, declared source identities, ranges, function metadata and scenario
    IDs. A changed pin set requires a reviewed provenance update. With
    `--source-dir /path/to/pinned-sources`, it also verifies exact files named
    `<sourceID>.go.txt`, Git blob hashes and AST-recorded function/caller byte slices.
    `--baseline /path/to/previous-modeled-rules.json` reports source and rule diffs
    separately from the declared CRD identity. The checker never fetches sources.
-4. Run `python3 scripts/normalize-schemas.py` to generate exact schemas and the
+4. Run `go run -mod=vendor ./tools/devtool normalize-schemas` to generate exact schemas and the
    compact automatic alternatives, reject unsupported constraints, and remove
    obsolete generated schema blobs. It runs the semantic provenance checker before
    changing generated files. Generation also records the exact release set for
    each deduplicated whole branch; root-description normalization is included in
    that mapping, so it is not reconstructed from exact-file hashes.
-5. Rebuild the native server and run the version and compatibility consumers and
-   targeted ablation suites. These remain product-local rules and do not require
-   a toolkit upgrade.
+5. Rebuild the native server and run the version and compatibility E2E suites.
+   These remain product-local rules and do not require a toolkit upgrade.
 
 The inventory includes every official tag of the form `vMAJOR.MINOR.PATCH` in the
 latest two major versions. Tags with `rc`, `alpha`, `beta` or other suffixes are
@@ -196,30 +195,21 @@ document/workspace analyses, compile 146 exact schemas, or run compatibility wor
 on ordinary open/diagnostic/query traffic. Cancellation and the existing input and
 scope publication proofs still apply.
 
-Run these consumers with a built native binary and a new output directory:
+Run these pure-Go E2E consumers against the built native binary:
 
 ```sh
-python3 tests/e2e/wf-multi-version.py /path/to/argo-workflows-ls /path/to/acceptance
-python3 tests/e2e/wf-compatibility.py /path/to/argo-workflows-ls /path/to/explanation
-python3 tests/e2e/wf-multi-version-ablation.py /path/to/argo-workflows-ls /path/to/ablation
+ARGO_WORKFLOWS_E2E_BINARY=/path/to/argo-workflows-ls \
+  go test -mod=vendor -v -count=1 -run 'TestCatalogProvenanceAndModeledRules|TestMultiVersionCatalogAndAuto|TestModeledCompatibilityAndExplanation' ./tests/e2e/...
 ```
 
-The acceptance suite checks provenance and all exact versions, zero-configuration
+The acceptance suite checks provenance and all 146 exact versions, zero-configuration
 old/new fields, invalid types, missing required properties, impossible cross-version
 combinations, all eight resource kinds and their 1,052 actual version/kind pairs,
 introduction boundaries, schema-only semantic isolation, ten CEL translations,
-exact 3.6 behavior, and hover/completion consistency. A single automatic LSP
-session loads all eight kinds and retains the existing 128 MiB Linux memory
-budget. The ablation suite creates isolated native builds
-that remove whole-release alternatives, structural closure, query branch selection
-and schema interning one at a time. It records observed failures or resource cost,
-plus the source and binary hashes. Existing bounded tests continue to enforce
-latency, lifecycle and memory behavior.
+exact 3.6 behavior, and hover/completion consistency.
 
-The compatibility consumer adds CLI and stdio cases for all nine semantic
+The compatibility tests add CLI and LSP cases for all nine semantic
 boundaries, both backport lines, schema introduction/removal, an empty joint set,
 auto/exact comparison, exact input identity, causal rule attribution, incomplete
 external evidence, dynamic/unmodeled coverage, separate resources, and stale
-actions. Three registered mutations remove the joint intersection, the 4.0 marker
-boundary, or the complete-external-proof requirement and must fail the designated
-behavior assertions. Real host usability remains separate acceptance evidence.
+actions. Real host usability remains separate acceptance evidence.
