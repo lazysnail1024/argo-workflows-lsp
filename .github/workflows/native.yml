@@ -92,10 +92,11 @@ jobs:
       - name: Stage verified linux/amd64 release assets
         shell: bash
         run: go run -mod=readonly ./tools/devtool release-stage --build artifacts/native-build/build.json --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}" --output artifacts/release-assets
-      - name: Verify Go vet, modeled-rule provenance, and internal package race checks
+      - name: Verify Go vet, repo hygiene, modeled-rule provenance, and internal package race checks
         shell: bash
         run: |
           go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
+          go run -mod=readonly ./tools/devtool lint-repo
           go run -mod=readonly ./tools/devtool check-modeled-rules --source-dir compat/upstream/semantic
           go test -mod=readonly -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...
       - name: Execute full Go hybrid E2E suite (catalog, domain, schema, LSP, Argo/Helm, packaging)

@@ -1,157 +1,37 @@
 # Development
 
-## Native language server
+Requires the exact Go version in [go.mod](go.mod) and a native C compiler (`GOWORK=off`, `CGO_ENABLED=1`, `GOTOOLCHAIN=local`). Dependencies resolve via `go.mod`/`go.sum` with `-mod=readonly`; no sibling checkout, Python, or Rust toolchain is required.
 
-Use the Go version in [go.mod](go.mod) and a C compiler for the
-Tree-sitter parser. CI pins Go and the compiler in
-[the native workflow](.github/workflows/native.yml). Dependencies come from
-`go.mod`/`go.sum`; the Go service needs neither Python, Rust, nor an editor checkout.
-
-From the repository root:
+## Build, lint, and test
 
 ```sh
+go mod download && go mod verify
 go build -mod=readonly -o build/argo-workflows-ls ./cmd/argo-workflows-ls
 go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
-./build/argo-workflows-ls version --json
-./build/argo-workflows-ls check --root tests/fixtures/schema --format json
+go run -mod=readonly ./tools/devtool lint-repo
+go run -mod=readonly ./tools/devtool check-modeled-rules --source-dir compat/upstream/semantic
+go test -mod=readonly -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...
+go test -mod=readonly -race -short -count=1 -timeout 10m ./tests/e2e/...
 ```
 
-The schema fixture directory deliberately includes invalid inputs, so the last
-command can return diagnostics and a nonzero exit code. For a clean smoke check,
-use the minimal Workflow from the [README](README.md) in its own directory.
-A direct `go build` is a development build. Release builds additionally require a
-clean exact source commit and the root [VERSION](VERSION):
+## Full E2E with real Argo CLI 3.6.0, Helm 3/4, and packaging
 
 ```sh
-go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"
+go run -mod=readonly ./tools/devtool install-tools --output artifacts/local/tools
+go run -mod=readonly ./tools/devtool native-build --output artifacts/local/build --platform linux/amd64
+ARGO_WORKFLOWS_E2E_BINARY="$PWD/artifacts/local/build/argo-workflows-ls" \
+ARGO_WORKFLOWS_TEST_ARGO="$PWD/artifacts/local/tools/argo" \
+ARGO_WORKFLOWS_TEST_HELM3="$PWD/artifacts/local/tools/helm" \
+ARGO_WORKFLOWS_TEST_HELM4="$PWD/artifacts/local/tools/helm4/helm" \
+ARGO_WORKFLOWS_TEST_TOOLS_REQUIRED=1 \
+ARGO_WORKFLOWS_TEST_PACKAGING=1 \
+ARGO_WORKFLOWS_E2E_REPORT="$PWD/artifacts/local/e2e-report.json" \
+  go test -mod=readonly -v -count=1 -timeout 15m ./tests/e2e/...
 ```
 
-The source version, adapter version and adapter native pin are independent.
-Current values, installation, release triggers and publication requirements live
-in [distribution.md](docs/distribution.md). Building current source does not
-replace an already published binary with the same version.
+## Release identity and contracts
 
-## Shared toolkit
-
-[contracts/toolkit.lock.json](contracts/toolkit.lock.json) pins the published
-toolkit release and source commit; [go.mod](go.mod) selects the same Go module
-version. The `source`, `yamlview`, `yamlvalue`, `schemaquery`, `edit`,
-`index` and `workspace` packages match that pin. No sibling checkout or local
-`replace` is required. The hash-locked [API contract](contracts/toolkit-design-6.md)
-is a build and identity input; its filename does not make it an obsolete design
-document.
-
-Treat an upgrade as an explicit consumer decision. Keep the existing pin until a
-contract diff and a fixed candidate commit demonstrate a benefit in Workflows
-workloads; matching another product's pin is not an upgrade reason.
-
-1. Record the old consumer commit, toolkit lock, contract digest and toolchain.
-   Rebuild that combination independently before replacing it, using the check
-   below. Keep the old checkout and evidence available for comparison.
-2. Review the candidate contract against the locked snapshot, then fix the full
-   provider SHA. Run the provider's compatibility checks against fixed consumer
-   commits. Record both revisions; this
-   proves compatibility with those consumers, not that they adopted the candidate.
-3. In an isolated consumer candidate, update `go.mod`, `go.sum`, the contract
-   snapshot and all lock identities together, then run `go mod download && go mod verify`.
-4. Verify the contract SHA-256 against `contractFile` in the
-   lock and the provider contract. Reproduce `sourceSHA256` using the runtime
-   snapshot procedure at the pinned provider commit. For the current
-   `go-module-release` adoption, `zipSHA256` is the SHA-256 of the Go module archive
-   returned as `Zip` by `go mod download -json`, not the local snapshot ZIP. Check
-   `Origin.Hash` against `implementationCommit`; separately compare `Sum` and
-   `GoModSum` with the module and `/go.mod` entries in `go.sum`. These Go `h1:`
-   checksums are not raw archive SHA-256 values.
-5. Build the actual consumer with `GOWORK=off` and no `replace`, check the linked
-   dependency identity, then run the Go unit/race and hybrid E2E suites from
-   [CI](docs/CI.md): diagnostics, strict projection, cancellation/lifecycle,
-   editing refusal and final bytes, and catalog/compatibility coverage. Retain
-   source and binary hashes, commands, tool versions, raw output and assertions.
-   Commit module, contract and provenance changes together only when
-   authorized. Consumer acceptance, adoption, native publication and real Zed
-   acceptance remain separate evidence stages.
-
-To retrieve the exact module archive into a fresh cache for the identity check,
-run from the consumer root with the pinned Go toolchain installed (reading
-`module` and `implementationVersion` from `contracts/toolkit.lock.json`):
-
-```sh
-toolkit_cache=$(mktemp -d)
-GOWORK=off GOMODCACHE="$toolkit_cache" go mod download -json "github.com/lazysnail1024/k8s-crd-toolkit@v0.0.1-alpha.2"
-```
-
-Retain the returned JSON and hash the exact `Zip` path it reports. Preserve the
-archive or its verification evidence before removing the temporary cache.
-
-For an independent rebuild, extract a fixed consumer commit into an otherwise
-empty directory outside a parent workspace (or make a clean standalone checkout).
-From that extracted root, with the Go/C toolchain available:
-
-```sh
-GOWORK=off go mod edit -json
-GOWORK=off go mod download && GOWORK=off go mod verify
-CGO_ENABLED=1 GOWORK=off go build -mod=readonly -buildvcs=false -trimpath -o build/argo-workflows-ls ./cmd/argo-workflows-ls
-go version -m build/argo-workflows-ls
-./build/argo-workflows-ls version --json
-```
-
-Require an empty `Replace` list, the module version in `go.mod` equal to the
-lock's `implementationVersion`, and the same version in both binary metadata and
-`toolkitVersion`. Also compare the contract file's SHA-256 with the lock.
-Install the pinned Go toolchain beforehand because toolchain acquisition is
-separate. This development build deliberately makes no release source-commit
-claim. Build success and an identity probe do not establish behavioral acceptance.
-
-Release builds and packaging verification run through `tools/devtool` as
-described in [CI](docs/CI.md).
-
-The toolkit provides strict YAML values, bounded alias/merge expansion, source
-coordinates, schema graph queries and indexing primitives. Workflows owns GVKs,
-versions, namespaces, references, rule messages, logical-result budgets and edit
-safety. A failed shared query must not fall back to another complete decoder or
-schema walker. See [module and dependency boundaries](docs/architecture.md).
-
-## Zed adapter
-
-The standalone Rust crate, extension manifest, installers, snippets, WASI
-runtime tests, and packaging workflows live in the separate
-[`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows)
-repository. Its `native-server-version` pins a published release from
-`lazysnail1024/argo-workflows-lsp`. To test local Go server changes in Zed,
-build `argo-workflows-ls` here and configure an absolute
-`lsp.argo-workflows-ls.settings.serverPath` as shown in the
-[configuration reference](docs/configuration.md).
-
-## Choosing validation
-
-Use the pure-Go internal tests and hybrid E2E suite in [tests/e2e](tests/e2e)
-for the behavior being changed. The [CI reference](docs/CI.md) documents the
-workflows, `tools/devtool` commands, verification gates, and JSON E2E report
-format.
-
-- Domain or editing changes: run `go test -mod=readonly -v ./tests/e2e/...` and
-  verify exact diagnostics, ranges, final edited bytes, and refusal cases.
-- YAML/schema changes: keep real upstream CRD checks separate from synthetic
-  schema queries; run the schema query and catalog tests in `tests/e2e`.
-- Index/lifecycle changes: run `go test -mod=readonly -race ./internal/...` and
-  the LSP lifecycle E2E tests covering open-buffer authority, cancellation,
-  and configuration revalidation.
-- Packaging/release changes: run `tools/devtool native-build`,
-  `tools/devtool release-stage`, and `TestNativeBuildPackageAndRelease`.
-- Catalog updates: follow [the catalog update procedure](docs/multi-version-support.md)
-  and retain upstream commit IDs, content hashes and the complete version matrix.
-
-## Maintaining documentation
-
-Keep [docs/README.md](docs/README.md) as the navigation entry. Document implemented
-behavior in usage, architecture, CI or distribution pages; record durable
-problem-cause-fix-regression lessons in
-[lessons-learned.md](docs/lessons-learned.md). Remove superseded plans, audit
-snapshots and progress reports after their useful facts enter those pages.
-Do not duplicate current versions or full test inventories in several documents.
-
-The toolkit contract and [native release body](docs/native-release-notes.md) are
-machine-consumed inputs and retain their paths. A contract change requires its
-identity update; a release body belongs to the corresponding release version.
-Every PR runs the full five-platform native workflow and `Acceptance gate`; see
-[CI](docs/CI.md).
+- Release version check: `go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"`
+- Hash-locked toolkit dependency contract: [contracts/toolkit.lock.json](contracts/toolkit.lock.json) and [contracts/toolkit-design-6.md](contracts/toolkit-design-6.md) (verified by `devtool lint-repo`).
+- CI workflows (including 8-shard E2E alignment checked by `lint-repo`): [.github/workflows/native.yml](.github/workflows/native.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
+- Standalone Zed adapter: [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows).

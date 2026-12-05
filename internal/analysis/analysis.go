@@ -693,7 +693,7 @@ func ExpansionError(ctx context.Context) error {
 func WithInvocation(ctx context.Context) context.Context {
 	setIf(&ctx, ctx.Value(symbolQueryKey{}) == nil, context.WithValue(ctx, symbolQueryKey{}, &symbolQueryBudget{symbolQueryWorkLimit}))
 	setIf(&ctx, ctx.Value(expansionKey{}) == nil, WithLogicalResult(ctx))
-	if _, ok := ctx.Value(invocationKey{}).(*invocation); ok {
+	if st, ok := ctx.Value(invocationKey{}).(*invocation); ok && st != nil {
 		return ctx
 	}
 	return context.WithValue(ctx, invocationKey{}, &invocation{views: map[snapshotIdentity]yamlview.View{}, projections: map[projectionIdentity]projectedDocument{}})
@@ -724,7 +724,8 @@ func parseView(ctx context.Context, s source.Snapshot) (v yamlview.View, err err
 	defer acatch(&err)
 	acheck(ctx.Err())
 	worktrace.Inc(ctx, worktrace.ViewLookups)
-	st, key := ctx.Value(invocationKey{}).(*invocation), snapshotKey(s)
+	st, _ := ctx.Value(invocationKey{}).(*invocation)
+	key := snapshotKey(s)
 	if st != nil {
 		if v, ok := st.views[key]; ok {
 			worktrace.Inc(ctx, worktrace.ViewHits)
@@ -777,7 +778,8 @@ func project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	defer acatch(&err)
 	acheck(ctx.Err())
 	worktrace.Inc(ctx, worktrace.ProjectionLookups)
-	st, key := ctx.Value(invocationKey{}).(*invocation), projectionIdentity{snapshotKey(snapshot), version, doc.Span()}
+	st, _ := ctx.Value(invocationKey{}).(*invocation)
+	key := projectionIdentity{snapshotKey(snapshot), version, doc.Span()}
 	if st != nil {
 		if v, ok := st.projections[key]; ok {
 			worktrace.Inc(ctx, worktrace.ProjectionHits)
@@ -899,7 +901,8 @@ func (b *factBudget) value(ctx context.Context, value any, depth int) bool {
 }
 func CaptureFacts(ctx context.Context, w workspace.Workspace) (res *Facts) {
 	defer acatch(nil)
-	st, boundary, budget := ctx.Value(invocationKey{}).(*invocation), FactBoundary(w), factBudget{}
+	st, _ := ctx.Value(invocationKey{}).(*invocation)
+	boundary, budget := FactBoundary(w), factBudget{}
 	astop(st == nil || boundary == "" || ctx.Err() != nil || !budget.add(len(boundary), 1))
 	inputs, facts := make(map[snapshotIdentity]string, len(w.Documents)), &Facts{boundary, map[snapshotIdentity]yamlview.View{}, map[projectionIdentity]projectedDocument{}, map[snapshotIdentity]factBudget{}}
 	each(w.Documents, func(d workspace.Document) { inputs[snapshotKey(d.Snapshot)] = d.Target.Version })

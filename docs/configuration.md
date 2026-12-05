@@ -321,8 +321,8 @@ terminal reply and worker-slot release. Cancellation records retain the work
 already performed and separate `cancelToReplyNanoseconds` from
 `cancelToReleaseNanoseconds`. A `delivered` outcome means the existing owner
 accepted and wrote the response, which can itself contain a refusal. Trace data
-does not grant input authority or relax an edit guard. Full definitions and
-validation limits are in [the architecture](architecture.md#work-observability).
+does not grant input authority or relax an edit guard. Full counter definitions
+live in [internal/worktrace/trace.go](../internal/worktrace/trace.go).
 
 ## Boundaries
 
@@ -331,7 +331,7 @@ expressions. Missing or ambiguous sources do not receive guessed edits. A closed
 scope alone does not authorize Rename: current input, complete scope, unique
 binding, precise source locations and affected open-file versions must also be
 proven. Input, index and analysis-budget failures remain visible as incomplete
-analysis. See [architecture](architecture.md) and [troubleshooting](distribution.md#troubleshooting-and-editor-acceptance).
+analysis. See [troubleshooting](distribution.md#troubleshooting-and-editor-acceptance).
 
 Before publishing a Rename or resolved Quick Fix `WorkspaceEdit`, the session
 owner reacquires the effective root configuration and compares it with the
