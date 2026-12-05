@@ -125,18 +125,33 @@ func TestMain(m *testing.M) {
 	}
 	e2eBinarySHA256 = sha256Hex(binBytes)
 
+	fmt.Fprintf(os.Stderr, "[e2e-main +%s] starting (binary=%s)\n", time.Since(suiteStartTime).Round(time.Millisecond), e2eBinary)
+
 	toolHelperBin = filepath.Join(tmpDir, "toolhelper"+exeSuffix)
 	if err := buildGoBinary(repoRoot, toolHelperBin, "./tools/toolhelper"); err != nil {
 		fmt.Fprintln(os.Stderr, "build toolhelper:", err)
 		os.Exit(2)
 	}
-	devtoolBin = filepath.Join(tmpDir, "devtool"+exeSuffix)
-	if err := buildGoBinary(repoRoot, devtoolBin, "./tools/devtool"); err != nil {
-		fmt.Fprintln(os.Stderr, "build devtool:", err)
-		os.Exit(2)
+	fmt.Fprintf(os.Stderr, "[e2e-main +%s] toolhelper ready\n", time.Since(suiteStartTime).Round(time.Millisecond))
+
+	if envDevtool := os.Getenv("ARGO_WORKFLOWS_DEVTOOL_BIN"); envDevtool != "" {
+		abs, err := filepath.Abs(envDevtool)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "resolve ARGO_WORKFLOWS_DEVTOOL_BIN:", err)
+			os.Exit(2)
+		}
+		devtoolBin = abs
+	} else {
+		devtoolBin = filepath.Join(tmpDir, "devtool"+exeSuffix)
+		if err := buildGoBinary(repoRoot, devtoolBin, "./tools/devtool"); err != nil {
+			fmt.Fprintln(os.Stderr, "build devtool:", err)
+			os.Exit(2)
+		}
 	}
+	fmt.Fprintf(os.Stderr, "[e2e-main +%s] devtool ready (%s); entering m.Run\n", time.Since(suiteStartTime).Round(time.Millisecond), devtoolBin)
 
 	code := m.Run()
+	fmt.Fprintf(os.Stderr, "[e2e-main +%s] m.Run finished code=%d\n", time.Since(suiteStartTime).Round(time.Millisecond), code)
 	writeReport(code)
 	os.Exit(code)
 }
@@ -160,7 +175,11 @@ func locateRepoRoot(start string) (string, error) {
 func buildGoBinary(root, output, pkg string) error {
 	cmd := exec.Command("go", "build", "-mod=vendor", "-buildvcs=false", "-trimpath", "-o", output, pkg)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	env := append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+	if pkg == "./tools/toolhelper" || pkg == "./tools/devtool" {
+		env = append(env, "CGO_ENABLED=0")
+	}
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w\n%s", err, string(out))

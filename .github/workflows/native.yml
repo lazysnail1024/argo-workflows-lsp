@@ -189,12 +189,6 @@ jobs:
       - name: Stage verified release assets
         shell: bash
         run: go run -mod=vendor ./tools/devtool release-stage --build artifacts/native-build/build.json --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}" --output artifacts/release-assets
-      - name: Compile native Go E2E test binary
-        shell: bash
-        timeout-minutes: 5
-        run: |
-          mkdir -p artifacts/test-bin artifacts/e2e
-          go test -c -mod=vendor -o artifacts/test-bin/e2e-suite.exe ./tests/e2e
       - name: Execute native cross-platform Go E2E suite
         shell: bash
         timeout-minutes: 8
@@ -202,12 +196,7 @@ jobs:
           ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
           ARGO_WORKFLOWS_TEST_PACKAGING: '1'
           ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
-        run: |
-          set +e
-          (cd tests/e2e && ../../artifacts/test-bin/e2e-suite.exe -test.v -test.short -test.timeout=5m < /dev/null > "../../artifacts/e2e/${{ matrix.host.artifact }}-test.log" 2>&1)
-          ec=$?
-          cat "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
-          exit "$ec"
+        run: go run -mod=vendor ./tools/devtool run-e2e --short --timeout 3m --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
       - name: Retain per-platform release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

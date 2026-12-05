@@ -69,6 +69,8 @@ func main() {
 		err = cmdReleaseVerifyTag(os.Args[2:])
 	case "verify-reports":
 		err = cmdVerifyReports(os.Args[2:])
+	case "run-e2e":
+		err = cmdRunE2E(os.Args[2:])
 	case "install-tools":
 		err = cmdInstallTools(os.Args[2:])
 	case "check-modeled-rules":
@@ -92,7 +94,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: devtool <native-build|package-native|release-version|release-stage|release-collect|release-verify-tag|verify-reports|install-tools|check-modeled-rules|collect-catalog|normalize-schemas|vendor-native> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: devtool <native-build|package-native|release-version|release-stage|release-collect|release-verify-tag|verify-reports|run-e2e|install-tools|check-modeled-rules|collect-catalog|normalize-schemas|vendor-native> [flags]")
 }
 
 func hostPlatform() string {
