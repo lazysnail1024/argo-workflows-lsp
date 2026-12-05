@@ -13,7 +13,4 @@ func nativeDirectoryIdentity(file *os.File) (string, error) {
 	}
 	return fmt.Sprintf("windows:%x:%x:%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
 }
-
-func openRegular(root *os.Root, name string) (*os.File, error) {
-	return root.Open(name)
-}
+func openRegular(root *os.Root, name string) (*os.File, error) { return root.Open(name) }

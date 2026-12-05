@@ -52,8 +52,7 @@ Disk discovery accepts `.yaml` and `.yml`, excludes the product configuration
 itself and directories named `.git`, `vendor`, `node_modules` or `.argo-ls`, and
 does not follow child symlinks. A nested workspace root owns its own files.
 These rules are separate from a file's GVK and from Helm action recognition.
-See [config.go](../internal/workspace/config.go) and
-[stream.go](../internal/workspace/stream.go) for the executable rules.
+See [config.go](../internal/workspace/config.go) for the executable rules.
 
 ## Version selection and editor settings
 

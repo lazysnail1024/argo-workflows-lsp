@@ -19,7 +19,6 @@ func nativeDirectoryIdentity(file *os.File) (string, error) {
 	}
 	return fmt.Sprintf("unix:%x:%x", stat.Dev, stat.Ino), nil
 }
-
 func openRegular(root *os.Root, name string) (*os.File, error) {
 	// A race replacing a checked regular file with a FIFO must not block cache
 	// inspection. The caller verifies the opened file and its path identity.

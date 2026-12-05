@@ -1,180 +1,111 @@
-// Package helmsource recognizes a deliberately small, read-only Helm subset.
-// It never evaluates templates. Projection keeps every original byte offset.
 package helmsource
 
 import (
 	"context"
+	"slices"
+	"strings"
+
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
-	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
-	"strings"
 )
 
-type action struct {
-	start, end int
-	body       string
-}
+type (
+	action struct {
+		start, end int
+		body       string
+	}
+	hstop struct{}
+)
 
-func actions(text string) ([]action, bool) {
-	var out []action
+func failIf(ok bool) {
+	if ok {
+		panic(hstop{})
+	}
+}
+func scanQuote(s, quotes string, stop func(int) bool) (int, byte) {
+	q := byte(0)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case q != 0 && c == '\\' && q == '"':
+			i++
+		case q != 0 && c == q:
+			q = 0
+		case q == 0 && strings.IndexByte(quotes, c) >= 0:
+			q = c
+		case q == 0 && stop != nil && stop(i):
+			return i, 0
+		}
+	}
+	return len(s), q
+}
+func actions(text string) (out []action, ok bool) {
 	for at := 0; at < len(text); {
-		i := strings.Index(text[at:], "{{")
-		if i < 0 {
-			break
+		rel := strings.Index(text[at:], "{{")
+		if rel < 0 {
+			return out, true
 		}
-		i += at
-		j := i + 2
-		var quote byte
-		for ; j < len(text)-1; j++ {
-			c := text[j]
-			if quote != 0 {
-				if c == '\\' && quote == '"' {
-					j++
-					continue
-				}
-				if c == quote {
-					quote = 0
-				}
-				continue
-			}
-			if c == '`' || c == '"' || c == '\'' {
-				quote = c
-				continue
-			}
-			if c == '}' && text[j+1] == '}' {
-				break
-			}
-		}
+		i := at + rel
+		k, _ := scanQuote(text[i+2:], "`\"'", func(k int) bool { return i+2+k < len(text)-1 && text[i+2+k] == '}' && text[i+3+k] == '}' })
+		j := i + 2 + k
 		if j >= len(text)-1 {
 			return out, false
 		}
-		body := strings.TrimSpace(text[i+2 : j])
-		body = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(body, "-"), "-"))
-		out = append(out, action{i, j + 2, body})
-		at = j + 2
+		out, at = append(out, action{i, j + 2, strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text[i+2:j]), "-"), "-"))}), j+2
 	}
 	return out, true
 }
 func argo(body string) bool {
-	for _, p := range []string{"workflow.", "inputs.", "outputs.", "tasks.", "steps.", "item", "=", "pod.", "retries"} {
-		if strings.HasPrefix(body, p) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(strings.Fields("workflow. inputs. outputs. tasks. steps. item = pod. retries"), func(p string) bool { return strings.HasPrefix(body, p) })
 }
 func HasActions(text string) bool {
 	aa, ok := actions(text)
-	if !ok {
-		return strings.Contains(text, "{{")
-	}
-	for _, a := range aa {
-		if !argo(a.body) {
-			return true
-		}
-	}
-	return false
+	return !ok && strings.Contains(text, "{{") || ok && slices.ContainsFunc(aa, func(a action) bool { return !argo(a.body) })
 }
-
-// Project accepts literal raw-string emission and scalar Values/Release/Chart
-// accesses. Control flow and helpers can emit YAML structure, so are refused.
-// Unknown scalars remain Argo-dynamic values, never invented symbol names.
-func Project(ctx context.Context, s source.Snapshot) (source.Snapshot, bool) {
-	aa, ok := actions(s.Text())
-	if !ok {
-		return s, false
-	}
+func Project(ctx context.Context, s source.Snapshot) (res source.Snapshot, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, isStop := r.(hstop); !isStop {
+				panic(r)
+			}
+			res, ok = s, false
+		}
+	}()
 	text := s.Text()
+	aa, parsed := actions(text)
+	failIf(!parsed)
 	raw := []byte(text)
 	for _, a := range aa {
-		if argo(a.body) {
-			continue
-		}
-		if strings.ContainsAny(text[a.start:a.end], "\r\n") {
-			return s, false
-		}
-		for _, r := range text[a.start:a.end] {
-			if r > 127 {
-				return s, false
+		if !argo(a.body) {
+			seg, line := text[a.start:a.end], text[strings.LastIndex(text[:a.start], "\n")+1:a.start]
+			failIf(strings.ContainsAny(seg, "\r\n") || slices.ContainsFunc([]byte(seg), func(b byte) bool { return b > 127 }) || !strings.Contains(line, ":") && !strings.Contains(line, "- "))
+			_, quoted := scanQuote(line, "'\"", nil)
+			copy(raw[a.start:a.end], strings.Repeat(" ", a.end-a.start))
+			if len(a.body) >= 2 && a.body[0] == '`' && a.body[len(a.body)-1] == '`' {
+				lit := a.body[1 : len(a.body)-1]
+				failIf(strings.ContainsAny(lit, "\r\n`") || quoted == 0)
+				copy(raw[a.start+strings.Index(seg, "`")+1:], lit)
+			} else {
+				parts, rep := strings.Split(a.body, "|"), map[bool]string{true: "{{x}}", false: "'{{x}}'"}[quoted != 0]
+				failIf(!strings.HasPrefix(a.body, ".Values.") && !strings.HasPrefix(a.body, ".Release.") && !strings.HasPrefix(a.body, ".Chart.") || len(parts) > 2 || len(parts) == 2 && strings.TrimSpace(parts[1]) != "quote" || len(rep) > a.end-a.start || strings.ContainsFunc(strings.TrimSpace(parts[0]), func(r rune) bool {
+					return !(r == '.' || r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+				}))
+				copy(raw[a.start:], rep)
 			}
-		}
-		line := text[strings.LastIndex(text[:a.start], "\n")+1 : a.start]
-		// A projection is only safe within a scalar on a mapping/sequence line.
-		if !strings.Contains(line, ":") && !strings.Contains(line, "- ") {
-			return s, false
-		}
-		var quoted byte
-		for i := 0; i < len(line); i++ {
-			if quoted != 0 {
-				if line[i] == '\\' && quoted == '"' {
-					i++
-					continue
-				}
-				if line[i] == quoted {
-					quoted = 0
-				}
-			} else if line[i] == '\'' || line[i] == '"' {
-				quoted = line[i]
-			}
-		}
-		for i := a.start; i < a.end; i++ {
-			raw[i] = ' '
-		}
-		if len(a.body) >= 2 && a.body[0] == '`' && a.body[len(a.body)-1] == '`' {
-			literal := a.body[1 : len(a.body)-1]
-			if strings.ContainsAny(literal, "\r\n`") || quoted == 0 {
-				return s, false
-			}
-			start := a.start + strings.Index(text[a.start:a.end], "`") + 1
-			copy(raw[start:], literal)
-		} else {
-			body := a.body
-			if !(strings.HasPrefix(body, ".Values.") || strings.HasPrefix(body, ".Release.") || strings.HasPrefix(body, ".Chart.")) {
-				return s, false
-			}
-			// Only simple field accesses and the scalar quote filter are recognized.
-			parts := strings.Split(body, "|")
-			if len(parts) > 2 || len(parts) == 2 && strings.TrimSpace(parts[1]) != "quote" {
-				return s, false
-			}
-			for _, r := range strings.TrimSpace(parts[0]) {
-				if !(r == '.' || r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
-					return s, false
-				}
-			}
-			replacement := "{{x}}"
-			if quoted == 0 {
-				replacement = "'{{x}}'"
-			}
-			if len(replacement) > a.end-a.start {
-				return s, false
-			}
-			copy(raw[a.start:], replacement)
 		}
 	}
 	projected, err := source.New(s.URI(), s.Revision(), string(raw))
-	if err != nil {
-		return s, false
-	}
+	failIf(err != nil)
 	worktrace.Parse(ctx, worktrace.ParseHelmCalls, len(projected.Text()))
 	view, err := yamlview.Parse(ctx, projected)
-	if err != nil {
-		return s, false
-	}
-	values := []source.Span{}
-	valid := true
+	failIf(err != nil)
+	values, valid := []source.Span{}, true
 	var visit func(yamlview.Node, bool)
 	visit = func(n yamlview.Node, value bool) {
-		if n.Kind() == yamlview.Scalar {
-			if value {
-				values = append(values, n.Span())
-			} else {
-				for _, a := range aa {
-					if a.start >= n.Span().Start && a.start < n.Span().End {
-						valid = false
-					}
-				}
-			}
+		if n.Kind() == yamlview.Scalar && value {
+			values = append(values, n.Span())
+		} else if n.Kind() == yamlview.Scalar {
+			valid = valid && !slices.ContainsFunc(aa, func(a action) bool { return a.start >= n.Span().Start && a.start < n.Span().End })
 		}
 		for _, m := range n.Members() {
 			visit(m.Key, false)
@@ -185,34 +116,13 @@ func Project(ctx context.Context, s source.Snapshot) (source.Snapshot, bool) {
 		}
 	}
 	for _, doc := range view.Documents() {
-		if !doc.Complete() {
-			return s, false
-		}
+		failIf(!doc.Complete())
 		visit(doc.Root(), false)
 	}
-	if !valid {
-		return s, false
-	}
-	for _, a := range aa {
-		if argo(a.body) {
-			continue
-		}
-		inside := false
-		for _, span := range values {
-			if a.start >= span.Start && a.start < span.End {
-				inside = true
-				break
-			}
-		}
-		if !inside {
-			return s, false
-		}
-	}
-	return projected, true
+	return projected, valid && !slices.ContainsFunc(aa, func(a action) bool {
+		return !argo(a.body) && !slices.ContainsFunc(values, func(sp source.Span) bool { return a.start >= sp.Start && a.start < sp.End })
+	})
 }
-
-// Identity removes actions only to recognize a statically written GVK for an
-// explicit render action. Its output must never drive navigation or validation.
 func Identity(s source.Snapshot) (source.Snapshot, bool) {
 	aa, ok := actions(s.Text())
 	if !ok {
@@ -221,11 +131,9 @@ func Identity(s source.Snapshot) (source.Snapshot, bool) {
 	raw := []byte(s.Text())
 	for _, a := range aa {
 		for i := a.start; i < a.end; i++ {
-			if raw[i] != '\r' && raw[i] != '\n' {
-				raw[i] = ' '
-			}
+			raw[i] = map[bool]byte{true: raw[i], false: ' '}[raw[i] == '\r' || raw[i] == '\n']
 		}
 	}
-	result, err := source.New(s.URI(), s.Revision(), string(raw))
-	return result, err == nil
+	res, err := source.New(s.URI(), s.Revision(), string(raw))
+	return res, err == nil
 }

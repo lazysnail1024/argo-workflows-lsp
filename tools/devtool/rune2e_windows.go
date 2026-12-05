@@ -11,25 +11,17 @@ import (
 )
 
 var (
-	dtKernel32      = syscall.NewLazyDLL("kernel32.dll")
-	dtCreateJob     = dtKernel32.NewProc("CreateJobObjectW")
-	dtSetJob        = dtKernel32.NewProc("SetInformationJobObject")
-	dtAssignJob     = dtKernel32.NewProc("AssignProcessToJobObject")
-	dtTerminateJob  = dtKernel32.NewProc("TerminateJobObject")
-	dtResumeProcess = syscall.NewLazyDLL("ntdll.dll").NewProc("NtResumeProcess")
+	dtKernel32                                                      = syscall.NewLazyDLL("kernel32.dll")
+	dtCreateJob, dtSetJob, dtAssignJob, dtTerminateJob, dtResumeJob = dtKernel32.NewProc("CreateJobObjectW"), dtKernel32.NewProc("SetInformationJobObject"), dtKernel32.NewProc("AssignProcessToJobObject"), dtKernel32.NewProc("TerminateJobObject"), syscall.NewLazyDLL("ntdll.dll").NewProc("NtResumeProcess")
 )
 
-type dtBasicJobLimit struct {
-	processTime, jobTime   int64
-	flags                  uint32
-	minWorking, maxWorking uintptr
-	active                 uint32
-	affinity               uintptr
-	priority, scheduling   uint32
-}
-
 type dtExtendedJobLimit struct {
-	basic                                          dtBasicJobLimit
+	processTime, jobTime                           int64
+	flags                                          uint32
+	minWorking, maxWorking                         uintptr
+	active                                         uint32
+	affinity                                       uintptr
+	priority, scheduling                           uint32
 	io                                             [6]uint64
 	processMemory, jobMemory, peakProcess, peakJob uintptr
 }
@@ -44,38 +36,34 @@ func startOwnedSuite(cmd *exec.Cmd) (func(), error) {
 		once.Do(func() {
 			_, _, _ = dtTerminateJob.Call(job, 1)
 			_ = syscall.CloseHandle(syscall.Handle(job))
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
+			doIf(cmd.Process != nil, func() { _ = cmd.Process.Kill() })
 		})
 	}
-	limits := dtExtendedJobLimit{}
-	limits.basic.flags = 0x2000 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	abort := func(f string, a ...any) (func(), error) {
+		cleanup()
+		_ = cmd.Wait()
+		return func() {}, fmt.Errorf(f, a...)
+	}
+	limits := dtExtendedJobLimit{flags: 0x2000}
 	if ok, _, e := dtSetJob.Call(job, 9, uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits)); ok == 0 {
 		cleanup()
 		return func() {}, fmt.Errorf("set kill-on-close suite job: %w", e)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x4} // CREATE_SUSPENDED
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x4}
 	if err := cmd.Start(); err != nil {
 		cleanup()
 		return func() {}, err
 	}
 	proc, err := syscall.OpenProcess(0x1|0x100|0x800, false, uint32(cmd.Process.Pid))
 	if err != nil {
-		cleanup()
-		_ = cmd.Wait()
-		return func() {}, fmt.Errorf("open suspended suite process: %w", err)
+		return abort("open suspended suite process: %w", err)
 	}
 	defer syscall.CloseHandle(proc)
 	if ok, _, e := dtAssignJob.Call(job, uintptr(proc)); ok == 0 {
-		cleanup()
-		_ = cmd.Wait()
-		return func() {}, fmt.Errorf("assign suite process to job: %w", e)
+		return abort("assign suite process to job: %w", e)
 	}
-	if status, _, _ := dtResumeProcess.Call(uintptr(proc)); status != 0 {
-		cleanup()
-		_ = cmd.Wait()
-		return func() {}, fmt.Errorf("resume suite process: status %#x", status)
+	if status, _, _ := dtResumeJob.Call(uintptr(proc)); status != 0 {
+		return abort("resume suite process: status %#x", status)
 	}
 	return cleanup, nil
 }

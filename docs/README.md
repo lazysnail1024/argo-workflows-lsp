@@ -15,7 +15,6 @@ code, lockfiles, and executable Go tests.
 | Offline CRD catalog, version coverage, and update procedure | [Multi-Version Support](multi-version-support.md) |
 | Native and adapter distribution, offline installation, and recovery | [Distribution](distribution.md) |
 | CI workflows, required gates, devtool commands, and E2E verification | [CI](CI.md) |
-| Vendored Expr and JSON Schema patches and regeneration rules | [Vendored Patches](VENDORED_PATCHES.md) |
 | Multi-root and workspace behavior in Zed | [Zed Workspaces](zed-workspaces.md) |
 
 The [toolkit contract](../contracts/toolkit-design-6.md) and
