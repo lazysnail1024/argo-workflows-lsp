@@ -44,7 +44,7 @@ type boundedOutput struct {
 func baseToolEnv(kubeconfig string) []string {
 	env := []string{"PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8", "KUBECONFIG=" + kubeconfig}
 	if runtime.GOOS == "windows" {
-		for _, key := range []string{"SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP"} {
+		for _, key := range []string{"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "COMSPEC"} {
 			if val := os.Getenv(key); val != "" {
 				env = append(env, key+"="+val)
 			}
@@ -57,6 +57,9 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	total := len(p)
 	b.budget.mu.Lock()
 	defer b.budget.mu.Unlock()
+	if b.budget.overflow {
+		return total, nil
+	}
 	remaining := 10*1024*1024 - b.budget.bytes
 	if len(p) > remaining {
 		b.budget.overflow = true
@@ -69,21 +72,74 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 func toolRun(parent context.Context, path string, args, env []string) ([]byte, []byte, int, error) {
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, 2, err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, nil, 2, err
+	}
+
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = env
 	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+
 	budget := &outputBudget{cancel: cancel}
 	stdout := boundedOutput{budget: budget}
 	stderr := boundedOutput{budget: budget}
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+
 	cleanup, err := startTool(cmd)
-	if err == nil {
-		defer cleanup()
-		err = cmd.Wait()
+	_ = outW.Close()
+	_ = errW.Close()
+	if err != nil {
+		_ = outR.Close()
+		_ = errR.Close()
+		if parent.Err() != nil {
+			err = parent.Err()
+		}
+		return nil, nil, 2, err
 	}
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&stdout, outR)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&stderr, errR)
+	}()
+	wgDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(wgDone)
+	}()
+
+	err = cmd.Wait()
+	grace := time.NewTimer(100 * time.Millisecond)
+	select {
+	case <-wgDone:
+		grace.Stop()
+		cleanup()
+	case <-grace.C:
+		cleanup()
+		<-wgDone
+		if err == nil {
+			err = fmt.Errorf("subprocess left open stdio descriptors after exit")
+		}
+	}
+	_ = outR.Close()
+	_ = errR.Close()
+
 	code := 0
 	if err != nil {
 		code = 2

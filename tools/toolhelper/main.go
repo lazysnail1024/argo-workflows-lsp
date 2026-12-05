@@ -26,7 +26,9 @@ func main() {
 		StopFile    string `json:"stopFile"`
 	}
 	var cfg helperConfig
-	if exe, err := os.Executable(); err == nil {
+	if raw, err := os.ReadFile("helper-config.json"); err == nil {
+		_ = json.Unmarshal(raw, &cfg)
+	} else if exe, err := os.Executable(); err == nil {
 		if raw, err := os.ReadFile(exe + ".json"); err == nil {
 			_ = json.Unmarshal(raw, &cfg)
 		}
@@ -132,33 +134,36 @@ func main() {
 			_, _ = os.Stdout.Write(chunkOut)
 			_, _ = os.Stderr.Write(chunkErr)
 		}
-		os.Exit(7)
-	default:
-		// sleep / version-sleep / help-sleep / deadline
-		deadline := time.Now().Add(45 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(stopFile); err == nil {
 				break
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(30 * time.Millisecond)
+		}
+		os.Exit(7)
+	default:
+		// sleep / version-sleep / help-sleep / deadline
+		deadline := time.Now().Add(35 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(stopFile); err == nil {
+				break
+			}
+			time.Sleep(30 * time.Millisecond)
 		}
 		os.Exit(0)
 	}
 }
 
 func runChildWorker(marker, stopFile string) {
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(35 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(stopFile); err == nil {
 			return
 		}
 		if marker != "" && marker != os.DevNull {
-			f, err := os.OpenFile(marker, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-			if err == nil {
-				_, _ = f.WriteString("tick\n")
-				_ = f.Close()
-			}
+			_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
 }

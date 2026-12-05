@@ -9,26 +9,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func pidAlive(pid int) bool {
-	if runtime.GOOS == "windows" {
-		out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").Output()
-		if err != nil {
-			return false
-		}
-		return strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid))
+func previewOut(b []byte) string {
+	const limit = 512
+	if len(b) <= limit {
+		return string(b)
 	}
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
-	if err != nil {
-		return false
-	}
-	s := strings.TrimSpace(string(out))
-	return s != "" && !strings.HasPrefix(s, "Z")
+	return fmt.Sprintf("%s... (truncated %d total bytes)", string(b[:limit]), len(b))
 }
 
 func TestSubprocessToolProcessBoundaries(t *testing.T) {
@@ -82,21 +73,21 @@ func TestSubprocessToolProcessBoundaries(t *testing.T) {
 			} else {
 				args = []string{"lint-official", "--root", ws, "--argo-binary", helperPath}
 			}
-			ec, stdout, _ := runCLISubprocess(t, "", nil, args...)
+			ec, stdout, _ := runCLISubprocess(t, dir, nil, args...)
 			if ec != tc.wantExit {
-				t.Fatalf("%s-%s exit=%d want=%d stdout=%s", tc.tool, tc.mode, ec, tc.wantExit, string(stdout))
+				t.Fatalf("%s-%s exit=%d want=%d stdout=%s", tc.tool, tc.mode, ec, tc.wantExit, previewOut(stdout))
 			}
 			var rep map[string]any
 			if err := json.Unmarshal(stdout, &rep); err != nil {
-				t.Fatalf("%s-%s invalid JSON stdout=%s: %v", tc.tool, tc.mode, string(stdout), err)
+				t.Fatalf("%s-%s invalid JSON stdout=%s: %v", tc.tool, tc.mode, previewOut(stdout), err)
 			}
 			if rep["analysisComplete"] != false || fmt.Sprint(rep["error"]) == "" {
-				t.Fatalf("%s-%s expected incomplete error JSON: %v", tc.tool, tc.mode, rep)
+				t.Fatalf("%s-%s expected incomplete error JSON: analysisComplete=%v error=%v", tc.tool, tc.mode, rep["analysisComplete"], rep["error"])
 			}
 			rawOut, _ := rep["stdout"].(string)
 			rawErr, _ := rep["stderr"].(string)
 			if !strings.Contains(rawOut, "raw-start") || !strings.Contains(rawErr, "raw-error") {
-				t.Fatalf("%s-%s missing raw tool output: out=%q err=%q", tc.tool, tc.mode, rawOut, rawErr)
+				t.Fatalf("%s-%s missing raw tool output: out=%q err=%q", tc.tool, tc.mode, previewOut([]byte(rawOut)), previewOut([]byte(rawErr)))
 			}
 			if len(rawOut)+len(rawErr) > 10*1024*1024 {
 				t.Fatalf("%s-%s exceeded 10 MiB combined output bound", tc.tool, tc.mode)
@@ -139,37 +130,24 @@ func TestSubprocessToolProcessBoundaries(t *testing.T) {
 		chart := filepath.Join(ws, "chart")
 		writeFile(t, chart, "Chart.yaml", "apiVersion: v2\nname: sample\nversion: 0.1.0\n")
 		helperPath := stageToolHelper(t, dir, map[string]string{"tool": "helm", "mode": "render-valid"})
-		ec, stdout, _ := runCLISubprocess(t, "", nil,
+		ec, stdout, _ := runCLISubprocess(t, dir, nil,
 			"render-check", "--root", ws, "--chart", chart, "--helm-binary", helperPath, "--output", filepath.Join(chart, "out"))
 		if ec != 2 || !strings.Contains(strings.ToLower(string(stdout)), "outside") {
-			t.Fatalf("output inside chart must fail with exit 2: exit=%d stdout=%s", ec, string(stdout))
+			t.Fatalf("output inside chart must fail with exit 2: exit=%d stdout=%s", ec, previewOut(stdout))
 		}
 	})
 }
 
 func stageToolHelper(t *testing.T, dir string, cfg map[string]string) string {
 	t.Helper()
-	name := "fake-tool"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	dst := filepath.Join(dir, name)
-	raw, rerr := os.ReadFile(toolHelperBin)
-	if rerr != nil {
-		t.Fatalf("read toolhelper binary: %v", rerr)
-	}
-	if werr := os.WriteFile(dst, raw, 0o755); werr != nil {
-		t.Fatalf("copy toolhelper binary: %v", werr)
-	}
-	_ = os.Chmod(dst, 0o755)
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("marshal helper config: %v", err)
 	}
-	if err := os.WriteFile(dst+".json", cfgBytes, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "helper-config.json"), cfgBytes, 0o600); err != nil {
 		t.Fatalf("write helper config: %v", err)
 	}
-	return dst
+	return toolHelperBin
 }
 
 func TestRealArgoAndHelmIntegration(t *testing.T) {

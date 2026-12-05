@@ -34,6 +34,18 @@ type e2eExtendedJobLimit struct {
 	processMemory, jobMemory, peakProcess, peakJob uintptr
 }
 
+func pidAlive(pid int) bool {
+	const processQueryLimitedInformation = 0x1000
+	const synchronize = 0x00100000
+	h, err := syscall.OpenProcess(processQueryLimitedInformation|synchronize, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer syscall.CloseHandle(h)
+	s, err := syscall.WaitForSingleObject(h, 0)
+	return err == nil && s == syscall.WAIT_TIMEOUT
+}
+
 func startOwnedLSPProcess(cmd *exec.Cmd) (func(), error) {
 	job, _, err := e2eCreateJob.Call(0, 0)
 	if job == 0 {

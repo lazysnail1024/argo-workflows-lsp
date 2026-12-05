@@ -34,11 +34,16 @@ func startTool(cmd *exec.Cmd) (func(), error) {
 	if job == 0 {
 		return func() {}, fmt.Errorf("create process job: %w", err)
 	}
+	var jobMu sync.Mutex
 	var once sync.Once
+	closed := false
 	cleanup := func() {
 		once.Do(func() {
+			jobMu.Lock()
+			closed = true
 			terminateJob.Call(job, 1)
 			syscall.CloseHandle(syscall.Handle(job))
+			jobMu.Unlock()
 		})
 	}
 	limits := extendedJobLimit{}
@@ -52,34 +57,43 @@ func startTool(cmd *exec.Cmd) (func(), error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x4}
 	cmd.Cancel = func() error {
 		cleanup()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
 		return nil
 	}
+	jobMu.Lock()
 	if e := cmd.Start(); e != nil {
+		jobMu.Unlock()
 		cleanup()
 		return func() {}, e
 	}
+	if closed {
+		jobMu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return func() {}, fmt.Errorf("process job closed during start")
+	}
 	process, e := syscall.OpenProcess(0x1|0x100|0x800, false, uint32(cmd.Process.Pid))
 	if e != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
+		jobMu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		cleanup()
 		return func() {}, fmt.Errorf("open suspended process: %w", e)
 	}
 	defer syscall.CloseHandle(process)
 	if ok, _, e := assignJob.Call(job, uintptr(process)); ok == 0 {
-		cmd.Process.Kill()
-		cmd.Wait()
+		jobMu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		cleanup()
 		return func() {}, fmt.Errorf("assign process job: %w", e)
 	}
 	if status, _, _ := resumeProcess.Call(uintptr(process)); status != 0 {
-		cmd.Process.Kill()
-		cmd.Wait()
+		jobMu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		cleanup()
 		return func() {}, fmt.Errorf("resume assigned process: status %#x", status)
 	}
+	jobMu.Unlock()
 	return cleanup, nil
 }
