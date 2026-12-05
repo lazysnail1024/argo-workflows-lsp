@@ -127,12 +127,21 @@ func TestMain(m *testing.M) {
 
 	fmt.Fprintf(os.Stderr, "[e2e-main +%s] starting (binary=%s)\n", time.Since(suiteStartTime).Round(time.Millisecond), e2eBinary)
 
-	toolHelperBin = filepath.Join(tmpDir, "toolhelper"+exeSuffix)
-	if err := buildGoBinary(repoRoot, toolHelperBin, "./tools/toolhelper"); err != nil {
-		fmt.Fprintln(os.Stderr, "build toolhelper:", err)
-		os.Exit(2)
+	if envHelper := os.Getenv("ARGO_WORKFLOWS_TOOLHELPER_BIN"); envHelper != "" {
+		abs, err := filepath.Abs(envHelper)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "resolve ARGO_WORKFLOWS_TOOLHELPER_BIN:", err)
+			os.Exit(2)
+		}
+		toolHelperBin = abs
+	} else {
+		toolHelperBin = filepath.Join(tmpDir, "toolhelper"+exeSuffix)
+		if err := buildGoBinary(repoRoot, toolHelperBin, "./tools/toolhelper"); err != nil {
+			fmt.Fprintln(os.Stderr, "build toolhelper:", err)
+			os.Exit(2)
+		}
 	}
-	fmt.Fprintf(os.Stderr, "[e2e-main +%s] toolhelper ready\n", time.Since(suiteStartTime).Round(time.Millisecond))
+	fmt.Fprintf(os.Stderr, "[e2e-main +%s] toolhelper ready (%s)\n", time.Since(suiteStartTime).Round(time.Millisecond), toolHelperBin)
 
 	if envDevtool := os.Getenv("ARGO_WORKFLOWS_DEVTOOL_BIN"); envDevtool != "" {
 		abs, err := filepath.Abs(envDevtool)
@@ -193,8 +202,29 @@ func writeReport(exitCode int) {
 		return
 	}
 	reportMu.Lock()
-	tests := append([]testRecord(nil), recordedTests...)
+	currentTests := append([]testRecord(nil), recordedTests...)
 	reportMu.Unlock()
+
+	elapsedMs := time.Since(suiteStartTime).Milliseconds()
+	prevPassed := true
+	byName := map[string]testRecord{}
+	if existingBytes, err := os.ReadFile(reportPath); err == nil {
+		var prev e2eReport
+		if json.Unmarshal(existingBytes, &prev) == nil && prev.BinarySHA256 == e2eBinarySHA256 && prev.Platform == runtime.GOOS+"/"+runtime.GOARCH {
+			for _, r := range prev.Tests {
+				byName[r.Name] = r
+			}
+			elapsedMs += prev.ElapsedMs
+			prevPassed = prev.Passed
+		}
+	}
+	for _, r := range currentTests {
+		byName[r.Name] = r
+	}
+	tests := make([]testRecord, 0, len(byName))
+	for _, r := range byName {
+		tests = append(tests, r)
+	}
 	sort.Slice(tests, func(i, j int) bool { return tests[i].Name < tests[j].Name })
 	passedCount := 0
 	failedCount := 0
@@ -213,11 +243,11 @@ func writeReport(exitCode int) {
 		BinaryPath:    e2eBinary,
 		BinarySHA256:  e2eBinarySHA256,
 		ShortMode:     testing.Short(),
-		ElapsedMs:     time.Since(suiteStartTime).Milliseconds(),
+		ElapsedMs:     elapsedMs,
 		TestCount:     len(tests),
 		PassedCount:   passedCount,
 		FailedCount:   failedCount,
-		Passed:        exitCode == 0 && len(tests) > 0 && failedCount == 0,
+		Passed:        prevPassed && exitCode == 0 && len(tests) > 0 && failedCount == 0,
 		Tests:         tests,
 	}
 	if err := os.MkdirAll(filepath.Dir(reportPath), 0o755); err != nil {

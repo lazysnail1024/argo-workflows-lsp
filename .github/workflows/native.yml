@@ -189,14 +189,95 @@ jobs:
       - name: Stage verified release assets
         shell: bash
         run: go run -mod=vendor ./tools/devtool release-stage --build artifacts/native-build/build.json --version "${{ needs.prepare.outputs.version }}" --source-commit "${{ github.sha }}" --output artifacts/release-assets
-      - name: Execute native cross-platform Go E2E suite
+      - name: Compile native Go E2E binaries
         shell: bash
-        timeout-minutes: 8
+        timeout-minutes: 5
+        run: |
+          rm -rf artifacts/test-bin artifacts/e2e
+          mkdir -p artifacts/test-bin artifacts/e2e
+          go test -c -mod=vendor -buildvcs=false -trimpath -o artifacts/test-bin/e2e-suite.exe ./tests/e2e
+          CGO_ENABLED=0 go build -mod=vendor -buildvcs=false -trimpath -o artifacts/test-bin/toolhelper.exe ./tools/toolhelper
+          CGO_ENABLED=0 go build -mod=vendor -buildvcs=false -trimpath -o artifacts/test-bin/devtool.exe ./tools/devtool
+      - name: E2E 1/8 CLI and workspace
+        shell: bash
+        timeout-minutes: 3
         env:
           ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
           ARGO_WORKFLOWS_TEST_PACKAGING: '1'
           ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
-        run: go run -mod=vendor ./tools/devtool run-e2e --short --timeout 3m --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestCLISmokeAndOutputDelivery|TestWorkspaceConfigAndYAMLProjection)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 2/8 Catalog and compatibility
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestCatalogProvenanceAndModeledRules|TestMultiVersionCatalogAndAuto|TestModeledCompatibilityAndExplanation)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 3/8 Domain semantics
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestLocalDomainFixtures|TestExternalDomainResolution|TestInheritanceDAGAndAggregateBoundaries)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 4/8 Schema queries
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestRealCRDSchemaQueries|TestSyntheticSchemaQueryContract)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 5/8 Subprocess LSP lifecycle
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^TestSubprocessLSPLifecycleAndShutdown$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 6/8 In-process LSP editing
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestQuickFixesAndLocalRename|TestResourceRenameAndReferenceCandidates)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 7/8 Subprocess tool boundaries
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestSubprocessToolProcessBoundaries|TestRealArgoAndHelmIntegration)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+      - name: E2E 8/8 Native packaging
+        shell: bash
+        timeout-minutes: 3
+        env:
+          ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
+          ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
+          ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
+          ARGO_WORKFLOWS_TEST_PACKAGING: '1'
+          ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^TestNativeBuildPackageAndRelease$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
       - name: Retain per-platform release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
