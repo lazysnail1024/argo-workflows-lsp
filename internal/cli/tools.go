@@ -133,9 +133,7 @@ func toolRun(parent context.Context, path string, args, env []string) ([]byte, [
 	case <-grace.C:
 		cleanup()
 		<-wgDone
-		if err == nil {
-			err = fmt.Errorf("subprocess left open stdio descriptors after exit")
-		}
+		err = fmt.Errorf("subprocess left open stdio descriptors after exit")
 	}
 	_ = outR.Close()
 	_ = errR.Close()
@@ -644,7 +642,7 @@ func lintOfficialContext(ctx context.Context, args []string, outputWriter, error
 		}
 		return 0
 	}
-	if exitCode == 1 {
+	if _, ok := executionErr.(*exec.ExitError); ok && exitCode == 1 {
 		report["officialResult"] = "failed"
 		if !emit(report) {
 			return 2

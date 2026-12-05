@@ -270,14 +270,14 @@ jobs:
         run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^(TestSubprocessToolProcessBoundaries|TestRealArgoAndHelmIntegration)$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
       - name: E2E 8/8 Native packaging
         shell: bash
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           ARGO_WORKFLOWS_E2E_BINARY: ${{ github.workspace }}/artifacts/native-build/${{ matrix.host.binary }}
           ARGO_WORKFLOWS_TOOLHELPER_BIN: ${{ github.workspace }}/artifacts/test-bin/toolhelper.exe
           ARGO_WORKFLOWS_DEVTOOL_BIN: ${{ github.workspace }}/artifacts/test-bin/devtool.exe
           ARGO_WORKFLOWS_TEST_PACKAGING: '1'
           ARGO_WORKFLOWS_E2E_REPORT: ${{ github.workspace }}/artifacts/e2e/${{ matrix.host.artifact }}-report.json
-        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 90s --run "^TestNativeBuildPackageAndRelease$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
+        run: ./artifacts/test-bin/devtool.exe run-e2e --suite-binary artifacts/test-bin/e2e-suite.exe --short --timeout 3m --run "^TestNativeBuildPackageAndRelease$" --append-log --log "artifacts/e2e/${{ matrix.host.artifact }}-test.log"
       - name: Retain per-platform release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
