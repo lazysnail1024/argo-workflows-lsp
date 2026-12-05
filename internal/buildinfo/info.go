@@ -17,7 +17,6 @@ func Commit() any {
 	}
 	return SourceCommit
 }
-
 func IsDirty() bool { return Dirty != "false" }
 
 // ToolkitVersion reports the dependency linked into this executable.

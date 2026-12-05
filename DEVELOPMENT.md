@@ -2,16 +2,16 @@
 
 ## Native language server
 
-Use the Go version in [go.mod](go.mod) and a C compiler for the vendored
+Use the Go version in [go.mod](go.mod) and a C compiler for the
 Tree-sitter parser. CI pins Go and the compiler in
-[the native workflow](.github/workflows/native.yml). Native dependencies are
-vendored; the Go service needs neither Python, Rust, nor an editor checkout.
+[the native workflow](.github/workflows/native.yml). Dependencies come from
+`go.mod`/`go.sum`; the Go service needs neither Python, Rust, nor an editor checkout.
 
 From the repository root:
 
 ```sh
-go build -mod=vendor -o build/argo-workflows-ls ./cmd/argo-workflows-ls
-go vet -mod=vendor ./cmd/... ./internal/... ./tools/... ./tests/...
+go build -mod=readonly -o build/argo-workflows-ls ./cmd/argo-workflows-ls
+go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
 ./build/argo-workflows-ls version --json
 ./build/argo-workflows-ls check --root tests/fixtures/schema --format json
 ```
@@ -23,7 +23,7 @@ A direct `go build` is a development build. Release builds additionally require 
 clean exact source commit and the root [VERSION](VERSION):
 
 ```sh
-go run -mod=vendor ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"
+go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"
 ```
 
 The source version, adapter version and adapter native pin are independent.
@@ -31,11 +31,11 @@ Current values, installation, release triggers and publication requirements live
 in [distribution.md](docs/distribution.md). Building current source does not
 replace an already published binary with the same version.
 
-## Shared toolkit and vendored patches
+## Shared toolkit
 
 [contracts/toolkit.lock.json](contracts/toolkit.lock.json) pins the published
 toolkit release and source commit; [go.mod](go.mod) selects the same Go module
-version. The vendored `source`, `yamlview`, `yamlvalue`, `schemaquery`, `edit`,
+version. The `source`, `yamlview`, `yamlvalue`, `schemaquery`, `edit`,
 `index` and `workspace` packages match that pin. No sibling checkout or local
 `replace` is required. The hash-locked [API contract](contracts/toolkit-design-6.md)
 is a build and identity input; its filename does not make it an obsolete design
@@ -50,17 +50,11 @@ workloads; matching another product's pin is not an upgrade reason.
    below. Keep the old checkout and evidence available for comparison.
 2. Review the candidate contract against the locked snapshot, then fix the full
    provider SHA. Run the provider's compatibility checks against fixed consumer
-   commits. Record both revisions and any candidate vendor substitution; this
+   commits. Record both revisions; this
    proves compatibility with those consumers, not that they adopted the candidate.
 3. In an isolated consumer candidate, update `go.mod`, `go.sum`, the contract
-   snapshot and all lock identities together. Regenerate vendor with
-   `GOWORK=off go run -mod=vendor ./tools/devtool vendor-native`. The tool runs
-   `go mod vendor`, restores native parser sources, and verifies and reapplies
-   the Expr formatter and JSON Schema compiler patches. Plain `go mod vendor` is
-   insufficient.
-4. Compare every vendored toolkit file with the pinned provider's corresponding
-   runtime file, including C headers, and check that the expected vendor inventory
-   was not truncated. Verify the contract SHA-256 against `contractFile` in the
+   snapshot and all lock identities together, then run `go mod download && go mod verify`.
+4. Verify the contract SHA-256 against `contractFile` in the
    lock and the provider contract. Reproduce `sourceSHA256` using the runtime
    snapshot procedure at the pinned provider commit. For the current
    `go-module-release` adoption, `zipSHA256` is the SHA-256 of the Go module archive
@@ -73,7 +67,7 @@ workloads; matching another product's pin is not an upgrade reason.
    [CI](docs/CI.md): diagnostics, strict projection, cancellation/lifecycle,
    editing refusal and final bytes, and catalog/compatibility coverage. Retain
    source and binary hashes, commands, tool versions, raw output and assertions.
-   Commit module, vendor, contract and provenance changes together only when
+   Commit module, contract and provenance changes together only when
    authorized. Consumer acceptance, adoption, native publication and real Zed
    acceptance remain separate evidence stages.
 
@@ -86,10 +80,8 @@ toolkit_cache=$(mktemp -d)
 GOWORK=off GOMODCACHE="$toolkit_cache" go mod download -json "github.com/lazysnail1024/k8s-crd-toolkit@v0.0.1-alpha.2"
 ```
 
-Retain the returned JSON and hash the exact `Zip` path it reports. This fetch
-requires network access and verifies archive provenance; it is separate from the
-vendored offline build below. Preserve the archive or its verification evidence
-before removing the temporary cache.
+Retain the returned JSON and hash the exact `Zip` path it reports. Preserve the
+archive or its verification evidence before removing the temporary cache.
 
 For an independent rebuild, extract a fixed consumer commit into an otherwise
 empty directory outside a parent workspace (or make a clean standalone checkout).
@@ -97,22 +89,21 @@ From that extracted root, with the Go/C toolchain available:
 
 ```sh
 GOWORK=off go mod edit -json
-CGO_ENABLED=1 GOWORK=off GOPROXY=off GOSUMDB=off go build -mod=vendor -buildvcs=false -trimpath -o build/argo-workflows-ls ./cmd/argo-workflows-ls
+GOWORK=off go mod download && GOWORK=off go mod verify
+CGO_ENABLED=1 GOWORK=off go build -mod=readonly -buildvcs=false -trimpath -o build/argo-workflows-ls ./cmd/argo-workflows-ls
 go version -m build/argo-workflows-ls
 ./build/argo-workflows-ls version --json
 ```
 
-Require an empty `Replace` list, the module version in `go.mod` and
-`vendor/modules.txt` equal to the lock's `implementationVersion`, and the same
-version in both binary metadata and `toolkitVersion`. Also compare the contract
-file's SHA-256 with the lock. `GOPROXY=off` checks that the build uses committed
-vendor; install the pinned Go toolchain beforehand because toolchain acquisition
-is separate. This development build deliberately makes no release source-commit
+Require an empty `Replace` list, the module version in `go.mod` equal to the
+lock's `implementationVersion`, and the same version in both binary metadata and
+`toolkitVersion`. Also compare the contract file's SHA-256 with the lock.
+Install the pinned Go toolchain beforehand because toolchain acquisition is
+separate. This development build deliberately makes no release source-commit
 claim. Build success and an identity probe do not establish behavioral acceptance.
 
 Release builds and packaging verification run through `tools/devtool` as
-described in [CI](docs/CI.md). Patch provenance and verification requirements
-remain in [VENDORED_PATCHES.md](docs/VENDORED_PATCHES.md).
+described in [CI](docs/CI.md).
 
 The toolkit provides strict YAML values, bounded alias/merge expansion, source
 coordinates, schema graph queries and indexing primitives. Workflows owns GVKs,
@@ -138,11 +129,11 @@ for the behavior being changed. The [CI reference](docs/CI.md) documents the
 workflows, `tools/devtool` commands, verification gates, and JSON E2E report
 format.
 
-- Domain or editing changes: run `go test -mod=vendor -v ./tests/e2e/...` and
+- Domain or editing changes: run `go test -mod=readonly -v ./tests/e2e/...` and
   verify exact diagnostics, ranges, final edited bytes, and refusal cases.
 - YAML/schema changes: keep real upstream CRD checks separate from synthetic
   schema queries; run the schema query and catalog tests in `tests/e2e`.
-- Index/lifecycle changes: run `go test -mod=vendor -race ./internal/...` and
+- Index/lifecycle changes: run `go test -mod=readonly -race ./internal/...` and
   the LSP lifecycle E2E tests covering open-buffer authority, cancellation,
   and configuration revalidation.
 - Packaging/release changes: run `tools/devtool native-build`,

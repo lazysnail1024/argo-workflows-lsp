@@ -147,21 +147,21 @@ of every controller source in all 146 releases.
 
 ## Source update procedure
 
-1. Run `go run -mod=vendor ./tools/devtool collect-catalog` to record upstream release metadata,
+1. Run `go run -mod=readonly ./tools/devtool collect-catalog` to record upstream release metadata,
    the Git tag inventory, commit identities and content-addressed CRD sources.
 2. Review semantic source and caller changes independently of CRD changes. Retain
    exact upstream files at catalog-pinned commits, update
    `compat/modeled-rules.json`, the actual predicates and independent boundary
    scenarios where appropriate. Equal CRDs do not exempt this review: 3.4.16/17
    and 3.5.4/5 have equal CRD identities but different argument validation rules.
-3. Run `go run -mod=vendor ./tools/devtool check-modeled-rules`. It verifies reviewed release/commit
+3. Run `go run -mod=readonly ./tools/devtool check-modeled-rules`. It verifies reviewed release/commit
    inventory, declared source identities, ranges, function metadata and scenario
    IDs. A changed pin set requires a reviewed provenance update. With
    `--source-dir /path/to/pinned-sources`, it also verifies exact files named
    `<sourceID>.go.txt`, Git blob hashes and AST-recorded function/caller byte slices.
    `--baseline /path/to/previous-modeled-rules.json` reports source and rule diffs
    separately from the declared CRD identity. The checker never fetches sources.
-4. Run `go run -mod=vendor ./tools/devtool normalize-schemas` to generate exact schemas and the
+4. Run `go run -mod=readonly ./tools/devtool normalize-schemas` to generate exact schemas and the
    compact automatic alternatives, reject unsupported constraints, and remove
    obsolete generated schema blobs. It runs the semantic provenance checker before
    changing generated files. Generation also records the exact release set for
@@ -199,7 +199,7 @@ Run these pure-Go E2E consumers against the built native binary:
 
 ```sh
 ARGO_WORKFLOWS_E2E_BINARY=/path/to/argo-workflows-ls \
-  go test -mod=vendor -v -count=1 -run 'TestCatalogProvenanceAndModeledRules|TestMultiVersionCatalogAndAuto|TestModeledCompatibilityAndExplanation' ./tests/e2e/...
+  go test -mod=readonly -v -count=1 -run 'TestCatalogProvenanceAndModeledRules|TestMultiVersionCatalogAndAuto|TestModeledCompatibilityAndExplanation' ./tests/e2e/...
 ```
 
 The acceptance suite checks provenance and all 146 exact versions, zero-configuration

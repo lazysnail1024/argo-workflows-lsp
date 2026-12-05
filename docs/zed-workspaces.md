@@ -60,7 +60,7 @@ For this cross-file operation, select the resource name in `templateRef.name`,
 `templateRef.template` or `spec.templates[].name`. Those positions can support
 Definition while the local Rename model refuses them; such a refusal alone does
 not demonstrate a scope-isolation guard. The dispatch and resource proof are in
-[externalrename.go](../internal/analysis/externalrename.go).
+[internal/analysis/analysis.go](../internal/analysis/analysis.go).
 
 See the [configuration reference](configuration.md) for strict keys, target
 precedence and render profiles. Opening a broad parent can increase discovery
@@ -81,9 +81,8 @@ does not prove that a particular Zed version shares one process among visible
 worktrees or sends those changes to an existing process.
 
 The executable membership rules are in
-[workspace configuration](../internal/workspace/config.go),
-[disk discovery](../internal/workspace/stream.go) and
-[catalog ownership](../internal/lsp/catalog.go):
+[workspace configuration and disk discovery](../internal/workspace/config.go) and
+[catalog ownership](../internal/lsp/lsp.go):
 
 - The product reads `.argo-workflows-ls.yaml` at each root it owns. Opening the
   common parent does not recursively load a second configuration from every

@@ -1,114 +1,108 @@
-// Package assets loads the built-in normalized CRD schemas without network access.
 package assets
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/lazysnail1024/argo-workflows-lsp/compat"
-	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
-	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/lazysnail1024/argo-workflows-lsp/compat"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
+	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 //go:embed schemas/*.json
 var schemas embed.FS
 
-type offlineLoader struct{}
-
-func (offlineLoader) Load(url string) (any, error) {
-	return nil, fmt.Errorf("external schema reference is forbidden: %s", url)
-}
-
-func readDocument(file string) (map[string]any, error) {
-	return readDocumentContext(context.Background(), file)
-}
-
-func readDocumentContext(ctx context.Context, file string) (map[string]any, error) {
-	raw, err := schemas.ReadFile("schemas/" + file)
-	if err != nil {
-		return nil, err
+type (
+	M             = map[string]any
+	offlineLoader struct{}
+	compiledEntry struct {
+		schema   *jsonschema.Schema
+		preserve map[string]bool
 	}
-	var document map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
+	scErr struct{ error }
+)
+
+var (
+	compiledSchemas   sync.Map
+	schemaCompilation = make(chan struct{}, 1)
+	autoCompiler      *jsonschema.Compiler
+	autoDefs          = map[string]bool{}
+)
+
+func doIf(ok bool, fn func()) {
+	if ok {
+		fn()
+	}
+}
+func check(err error)            { doIf(err != nil, func() { panic(scErr{err}) }) }
+func must[T any](v T, e error) T { check(e); return v }
+func catch(errp *error) {
+	if r := recover(); r != nil {
+		e, ok := r.(scErr)
+		doIf(!ok, func() { panic(r) })
+		*errp = e.error
+	}
+}
+func (offlineLoader) Load(u string) (any, error) {
+	return nil, fmt.Errorf("external schema reference is forbidden: %s", u)
+}
+func readDocument(f string) (M, error) { return readDoc(context.Background(), f) }
+func readDoc(ctx context.Context, file string) (doc M, err error) {
+	defer catch(&err)
+	dec := json.NewDecoder(bytes.NewReader(must(schemas.ReadFile("schemas/" + file))))
+	dec.UseNumber()
 	worktrace.Add(ctx, worktrace.SchemaLoads, 1)
-	if err := decoder.Decode(&document); err != nil {
-		return nil, err
-	}
-	return document, nil
+	return doc, dec.Decode(&doc)
 }
-
-type compiledEntry struct {
-	schema   *jsonschema.Schema
-	preserve map[string]bool
-}
-
-// collectPreservedUnknownFields records the exact jsonschema.Schema.Location
-// strings for nodes carrying x-kubernetes-preserve-unknown-fields: true so
-// unknown-field checks reuse the compiled schema without decoding JSON twice.
-func collectPreservedUnknownFields(baseURL string, document map[string]any) map[string]bool {
-	var preserved map[string]bool
+func collectPreservedUnknownFields(baseURL string, doc M) map[string]bool {
+	preserved := map[string]bool{}
 	var walk func(any, string)
-	walk = func(value any, ptr string) {
-		switch node := value.(type) {
-		case map[string]any:
-			if ok, _ := node["x-kubernetes-preserve-unknown-fields"].(bool); ok {
-				if preserved == nil {
-					preserved = map[string]bool{}
-				}
-				preserved[baseURL+"#"+ptr] = true
-			}
-			for key, child := range node {
-				switch child.(type) {
-				case map[string]any, []any:
-					tok := strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
-					walk(child, ptr+"/"+url.PathEscape(tok))
-				}
+	walk = func(v any, ptr string) {
+		switch node := v.(type) {
+		case M:
+			ok, _ := node["x-kubernetes-preserve-unknown-fields"].(bool)
+			doIf(ok, func() { preserved[baseURL+"#"+ptr] = true })
+			for k, c := range node {
+				walk(c, ptr+"/"+url.PathEscape(strings.ReplaceAll(strings.ReplaceAll(k, "~", "~0"), "/", "~1")))
 			}
 		case []any:
-			for i, child := range node {
-				switch child.(type) {
-				case map[string]any, []any:
-					walk(child, ptr+"/"+strconv.Itoa(i))
-				}
+			for i, c := range node {
+				walk(c, ptr+"/"+strconv.Itoa(i))
 			}
 		}
 	}
-	walk(document, "")
-	return preserved
+	walk(doc, "")
+	return map[bool]map[string]bool{true: preserved}[len(preserved) > 0]
 }
-
-// Compiled schemas contain only immutable embedded catalog data. The key set is
-// bounded by the embedded schema files, not caller input. Warm queries bypass
-// the gate. Cold compilation is serialized to bound construction memory;
-// waiting requests can cancel independently of the active compiler.
-var compiledSchemas sync.Map // embedded filename -> *compiledEntry
-var schemaCompilation = make(chan struct{}, 1)
-
-func Compile(ctx context.Context, version, apiVersion, kind string) (*jsonschema.Schema, error) {
-	schema, _, err := CompileWithFieldPolicy(ctx, version, apiVersion, kind)
-	return schema, err
+func Compile(ctx context.Context, v, a, k string) (*jsonschema.Schema, error) {
+	s, _, e := CompileWithFieldPolicy(ctx, v, a, k)
+	return s, e
 }
-
-func CompileWithFieldPolicy(ctx context.Context, version, apiVersion, kind string) (*jsonschema.Schema, map[string]bool, error) {
+func CompileWithFieldPolicy(ctx context.Context, version, apiVersion, kind string) (s *jsonschema.Schema, preserve map[string]bool, err error) {
+	defer catch(&err)
 	worktrace.Add(ctx, worktrace.SchemaCompileCalls, 1)
-	file, err := compat.SchemaFile(version, apiVersion, kind)
-	if err != nil {
-		return nil, nil, err
+	file, fe := compat.SchemaFile(version, apiVersion, kind)
+	check(cmp.Or(fe, ctx.Err()))
+	load := func() *compiledEntry {
+		c, ok := compiledSchemas.Load(file)
+		doIf(ok, func() { worktrace.Add(ctx, worktrace.SchemaCompileHits, 1) })
+		e, _ := c.(*compiledEntry)
+		return e
 	}
-	if err = ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	if cached, ok := compiledSchemas.Load(file); ok {
-		worktrace.Add(ctx, worktrace.SchemaCompileHits, 1)
-		entry := cached.(*compiledEntry)
-		return entry.schema, entry.preserve, nil
+	if e := load(); e != nil {
+		return e.schema, e.preserve, nil
 	}
 	waiting := worktrace.Now(ctx)
 	select {
@@ -119,52 +113,146 @@ func CompileWithFieldPolicy(ctx context.Context, version, apiVersion, kind strin
 		return nil, nil, ctx.Err()
 	}
 	worktrace.Elapsed(ctx, worktrace.SchemaCompileWaitNanoseconds, waiting)
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+	check(ctx.Err())
+	if e := load(); e != nil {
+		return e.schema, e.preserve, nil
 	}
-	if cached, ok := compiledSchemas.Load(file); ok {
-		worktrace.Add(ctx, worktrace.SchemaCompileHits, 1)
-		entry := cached.(*compiledEntry)
-		return entry.schema, entry.preserve, nil
+	doc, p := must(readDoc(ctx, file)), map[string]bool(nil)
+	var compiled *jsonschema.Schema
+	if version == compat.DefaultVersion {
+		compiled = compileAuto(ctx, file, doc)
+	} else {
+		const schemaURL = "https://local.invalid/argo-schema.json"
+		doc = must(compactSchema(ctx, doc))
+		p = collectPreservedUnknownFields(schemaURL, doc)
+		compiler := jsonschema.NewCompiler()
+		compiler.DefaultDraft(jsonschema.Draft2020)
+		compiler.UseLoader(offlineLoader{})
+		check(compiler.AddResource(schemaURL, doc))
+		worktrace.Add(ctx, worktrace.SchemaCompiles, 1)
+		compiled = must(compiler.Compile(schemaURL))
 	}
-	// Compilation only needs this decoded map once; keeping it in the
-	// invocation cache duplicates the larger compiled schema's live memory.
-	document, err := readDocumentContext(ctx, file)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Exact CRDs are stored in expanded form for provenance and field lookup.
-	// Automatic compatibility already shares its release branches at build time.
-	if version != compat.DefaultVersion {
-		document, err = compactSchema(ctx, document)
-		if err != nil {
-			return nil, nil, err
+	actual, _ := compiledSchemas.LoadOrStore(file, &compiledEntry{compiled, p})
+	check(ctx.Err())
+	e := actual.(*compiledEntry)
+	return e.schema, e.preserve, nil
+}
+func walkSchemaChildren(node M, visit func(any) any) {
+	for k, val := range node {
+		switch k {
+		case "properties", "patternProperties", "dependentSchemas":
+			m, _ := val.(M)
+			for mk, c := range m {
+				m[mk] = visit(c)
+			}
+		case "items", "additionalProperties", "not", "contains", "propertyNames", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema":
+			node[k] = visit(val)
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			list, _ := val.([]any)
+			for i, c := range list {
+				list[i] = visit(c)
+			}
 		}
 	}
-
-	compiler := jsonschema.NewCompiler()
-	compiler.DefaultDraft(jsonschema.Draft2020)
-	compiler.UseLoader(offlineLoader{})
-	const schemaURL = "https://local.invalid/argo-schema.json"
-	var preserve map[string]bool
-	if version != compat.DefaultVersion {
-		preserve = collectPreservedUnknownFields(schemaURL, document)
+}
+func compileAuto(ctx context.Context, file string, doc M) *jsonschema.Schema {
+	if autoCompiler == nil {
+		autoCompiler = jsonschema.NewCompiler()
+		autoCompiler.DefaultDraft(jsonschema.Draft2020)
+		autoCompiler.UseLoader(offlineLoader{})
 	}
-	if err := compiler.AddResource(schemaURL, document); err != nil {
-		return nil, nil, err
+	defs, _ := doc["$defs"].(M)
+	addRes := func(u string, d M) {
+		var exists *jsonschema.ResourceExistsError
+		if err := autoCompiler.AddResource(u, d); err != nil && !errors.As(err, &exists) {
+			check(err)
+		}
 	}
+	var rewrite func(any) []string
+	rewrite = func(v any) (deps []string) {
+		node, ok := v.(M)
+		if !ok {
+			return nil
+		}
+		if ref, ok := node["$ref"].(string); ok && strings.HasPrefix(ref, "#/$defs/") {
+			k := strings.TrimPrefix(ref, "#/$defs/")
+			node["$ref"] = "https://local.invalid/defs/" + k + ".json"
+			deps = append(deps, k)
+		}
+		walkSchemaChildren(node, func(c any) any { deps = append(deps, rewrite(c)...); return c })
+		return deps
+	}
+	visiting := map[string]bool{}
+	var compileDef func(string)
+	compileDef = func(k string) {
+		if autoDefs[k] || visiting[k] {
+			return
+		}
+		check(ctx.Err())
+		visiting[k] = true
+		raw, _ := defs[k].(M)
+		if raw == nil {
+			return
+		}
+		for _, dep := range rewrite(raw) {
+			compileDef(dep)
+		}
+		u := "https://local.invalid/defs/" + k + ".json"
+		raw["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+		addRes(u, raw)
+		must(autoCompiler.Compile(u))
+		autoDefs[k] = true
+	}
+	delete(doc, "$defs")
+	for _, dep := range rewrite(doc) {
+		compileDef(dep)
+	}
+	u := "https://local.invalid/auto/" + file
+	addRes(u, doc)
 	worktrace.Add(ctx, worktrace.SchemaCompiles, 1)
-	schema, err := compiler.Compile(schemaURL)
-	if err != nil {
-		return nil, nil, err
+	return must(autoCompiler.Compile(u))
+}
+func compactSchema(ctx context.Context, doc M) (res M, err error) {
+	if err = ctx.Err(); err != nil || doc["$schema"] != "https://json-schema.org/draft/2020-12/schema" {
+		return doc, err
 	}
-	// Successful compilation depends only on immutable embedded schema bytes.
-	// Preserve it even if the requesting document changed during compilation;
-	// that caller still receives cancellation below, and failures are never cached.
-	actual, _ := compiledSchemas.LoadOrStore(file, &compiledEntry{schema: schema, preserve: preserve})
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+	defer catch(&err)
+	var scoped func(any, bool) bool
+	scoped = func(v any, root bool) bool {
+		check(ctx.Err())
+		switch node := v.(type) {
+		case M:
+			for k, c := range node {
+				if len(k) > 0 && k[0] == '$' && !(root && k == "$schema") || scoped(c, false) {
+					return true
+				}
+			}
+		case []any:
+			return slices.ContainsFunc(node, func(c any) bool { return scoped(c, false) })
+		}
+		return false
 	}
-	entry := actual.(*compiledEntry)
-	return entry.schema, entry.preserve, nil
+	if scoped(doc, true) {
+		return doc, nil
+	}
+	defs := M{}
+	var intern func(any, bool) any
+	intern = func(v any, root bool) any {
+		check(ctx.Err())
+		node, ok := v.(M)
+		if !ok {
+			return v
+		}
+		walkSchemaChildren(node, func(c any) any { return intern(c, false) })
+		if payload := must(json.Marshal(node)); !root && len(payload) >= 160 {
+			sum := sha256.Sum256(payload)
+			key := hex.EncodeToString(sum[:])
+			defs[key] = node
+			return M{"$ref": "#/$defs/" + key}
+		}
+		return node
+	}
+	intern(doc, true)
+	doIf(len(defs) > 0, func() { doc["$defs"] = defs })
+	return doc, nil
 }

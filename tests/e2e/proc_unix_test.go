@@ -17,7 +17,6 @@ func pidAlive(pid int) bool {
 	s := strings.TrimSpace(string(out))
 	return s != "" && !strings.HasPrefix(s, "Z")
 }
-
 func startOwnedLSPProcess(cmd *exec.Cmd) (func(), error) {
 	if err := cmd.Start(); err != nil {
 		return func() {}, err

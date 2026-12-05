@@ -15,8 +15,9 @@ local runs do not replace hosted five-platform verification.
 
 The native matrix covers `linux/amd64`, `linux/arm64`, `darwin/amd64`,
 `darwin/arm64`, and `windows/amd64`. The Go version comes from [go.mod](../go.mod),
-CGO requires the pinned C compiler per runner, and all module dependencies are
-vendored (`-mod=vendor`, `GOPROXY=off`). No Python runtime or Rust toolchain is
+CGO requires the pinned C compiler per runner, and module dependencies are
+verified with `go mod download && go mod verify` and built with `-mod=readonly`.
+No Python runtime or Rust toolchain is
 used in this repository's workflows. Acceptance jobs run with read-only
 `contents: read` permissions; only the `publish` job in `release.yml` requests
 `contents: write`.
@@ -24,24 +25,24 @@ used in this repository's workflows. Acceptance jobs run with read-only
 ## Native Workflow Pipeline
 
 1. **`prepare` (`Resolve exact candidate source and version`)**: runs
-   `go run -mod=vendor ./tools/devtool release-version` to verify [VERSION](../VERSION)
+   `go run -mod=readonly ./tools/devtool release-version` to verify [VERSION](../VERSION)
    and clean committed source at `github.sha`.
 2. **`linux-full` (`Native / linux/amd64`)**:
    - Installs checksum-pinned `argo` `3.6.0`, `helm` `3.19.0`, and `helm4` `4.3.1`
-     via `go run -mod=vendor ./tools/devtool install-tools`.
+     via `go run -mod=readonly ./tools/devtool install-tools`.
    - Builds the isolated release binary in a temporary `git worktree` with
      `-buildvcs=true` via `tools/devtool native-build`.
    - Stages and validates the platform binary, legal `.zip` archive, and
      `release-linux-amd64.json` via `tools/devtool release-stage`.
-   - Runs `go vet -mod=vendor ./cmd/... ./internal/... ./tools/... ./tests/...`,
+   - Runs `go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...`,
      `tools/devtool check-modeled-rules --source-dir compat/upstream/semantic`,
-     and `go test -mod=vendor -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...`.
-   - Runs the full pure-Go hybrid E2E suite (`go test -mod=vendor -v -count=1 -timeout 15m ./tests/e2e/...`)
+     and `go test -mod=readonly -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...`.
+   - Runs the full pure-Go hybrid E2E suite (`go test -mod=readonly -v -count=1 -timeout 15m ./tests/e2e/...`)
      with real `argo`, `helm` 3/4, packaging verification, and JSON report output.
 3. **`native` (`Native / <platform>` for `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`)**:
    - Runs `tools/devtool native-build` (enforcing `scripts/windows-runtime.json`
      and static linking on Windows) and `tools/devtool release-stage`.
-   - Runs `go test -mod=vendor -short -count=1 -timeout 15m ./tests/e2e/...`
+   - Runs the sharded short Go E2E suite (`tools/devtool run-e2e --suite-binary ... --short`)
      against the staged release binary with packaging verification and JSON report output.
 4. **`acceptance` (`Acceptance gate` on PRs)**:
    - Requires `prepare`, `linux-full`, and `native` to succeed.
@@ -66,13 +67,8 @@ execution model:
 
 | Test file | Behavioral coverage |
 | --- | --- |
-| [harness_test.go](../tests/e2e/harness_test.go) | Shared binary build/pinning, dual in-process & subprocess LSP clients, and verifiable JSON E2E report writer (`ARGO_WORKFLOWS_E2E_REPORT`). |
-| [cli_workspace_test.go](../tests/e2e/cli_workspace_test.go) | CLI smoke, `version --json`, `explain-config`, output delivery/write failures, workspace config, scopes, and YAML projection boundaries. |
-| [catalog_compatibility_test.go](../tests/e2e/catalog_compatibility_test.go) | Catalog provenance, `check-modeled-rules`, all 146 exact releases / 1,052 version-kind pairs, 4.1.6 CEL rules, `auto` vs exact pins, all 9 modeled compatibility rules, `joint-empty`, and LSP `explainAnalysis`. |
-| [domain_semantics_test.go](../tests/e2e/domain_semantics_test.go) | Local workflow semantics (all 15 fixtures), external `templateRef`/`workflowTemplateRef` resolution (all 8 scenarios), inheritance, DAG dependencies, and aggregate boundaries. |
-| [schema_queries_test.go](../tests/e2e/schema_queries_test.go) | Real CRD schema completion (plain & snippets), hover, and branch filtering across versions, plus synthetic `schemaquery` contract tests. |
-| [lsp_lifecycle_editing_test.go](../tests/e2e/lsp_lifecycle_editing_test.go) | Subprocess stdio LSP lifecycle/shutdown, worktrace cancellation recovery, Quick Fixes, local Rename, cross-file resource Rename, delivery-time config revalidation, and reference candidates. |
-| [tools_process_packaging_test.go](../tests/e2e/tools_process_packaging_test.go) | Subprocess tool boundaries & descendant PID reclamation (`tools/toolhelper`), real `argo` 3.6.0 / `helm` 3 & 4 integration, and `devtool` native-build / package / release staging controls. |
+| [suite_test.go](../tests/e2e/suite_test.go) | Shared binary build/pinning, dual in-process & subprocess LSP clients, verifiable JSON E2E report writer (`ARGO_WORKFLOWS_E2E_REPORT`), CLI smoke/`version --json`/`explain-config`/output delivery, workspace config/scopes/YAML projection, full 146-release / 1,052 version-kind catalog & 4.1.6 CEL & 9 modeled compatibility rules, local & external domain semantics, real CRD & synthetic `schemaquery` queries, subprocess stdio LSP lifecycle/editing/cancellation/rename/Quick Fixes, real `argo` 3.6.0 / `helm` 3 & 4 integration, and `devtool` native-build / package / release staging controls. |
+| [proc_unix_test.go](../tests/e2e/proc_unix_test.go), [proc_windows_test.go](../tests/e2e/proc_windows_test.go) | Platform-specific process liveness and process-group / Job Object teardown checks used by subprocess and descendant-PID reclamation tests (`tools/toolhelper`). |
 
 ## Local Verification Commands
 
@@ -80,19 +76,19 @@ From the repository root with the Go version from [go.mod](../go.mod) and a C co
 
 ```sh
 # Static checks, modeled-rule provenance, and internal race tests
-go vet -mod=vendor ./cmd/... ./internal/... ./tools/... ./tests/...
-go run -mod=vendor ./tools/devtool check-modeled-rules --source-dir compat/upstream/semantic
-go test -mod=vendor -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...
+go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
+go run -mod=readonly ./tools/devtool check-modeled-rules --source-dir compat/upstream/semantic
+go test -mod=readonly -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...
 
 # Native build and full E2E suite (writes verifiable JSON report)
-go run -mod=vendor ./tools/devtool native-build --output artifacts/local/build --platform linux/amd64
+go run -mod=readonly ./tools/devtool native-build --output artifacts/local/build --platform linux/amd64
 ARGO_WORKFLOWS_E2E_BINARY="$PWD/artifacts/local/build/argo-workflows-ls" \
 ARGO_WORKFLOWS_TEST_PACKAGING=1 \
 ARGO_WORKFLOWS_E2E_REPORT="$PWD/artifacts/local/e2e-report.json" \
-  go test -mod=vendor -v -count=1 -timeout 10m ./tests/e2e/...
+  go test -mod=readonly -v -count=1 -timeout 10m ./tests/e2e/...
 
 # Fast race-checked E2E subset
-go test -mod=vendor -race -short -count=1 -timeout 10m ./tests/e2e/...
+go test -mod=readonly -race -short -count=1 -timeout 10m ./tests/e2e/...
 ```
 
 To include the real `argo` 3.6.0, `helm` 3.19.0, and `helm` 4.3.1 integration
@@ -100,7 +96,7 @@ tests on `linux/amd64`, install the checksum-pinned tools once and export their
 paths:
 
 ```sh
-go run -mod=vendor ./tools/devtool install-tools --output artifacts/local/tools
+go run -mod=readonly ./tools/devtool install-tools --output artifacts/local/tools
 ARGO_WORKFLOWS_E2E_BINARY="$PWD/artifacts/local/build/argo-workflows-ls" \
 ARGO_WORKFLOWS_TEST_ARGO="$PWD/artifacts/local/tools/argo" \
 ARGO_WORKFLOWS_TEST_HELM3="$PWD/artifacts/local/tools/helm" \
@@ -108,7 +104,7 @@ ARGO_WORKFLOWS_TEST_HELM4="$PWD/artifacts/local/tools/helm4/helm" \
 ARGO_WORKFLOWS_TEST_TOOLS_REQUIRED=1 \
 ARGO_WORKFLOWS_TEST_PACKAGING=1 \
 ARGO_WORKFLOWS_E2E_REPORT="$PWD/artifacts/local/e2e-report.json" \
-  go test -mod=vendor -v -count=1 -timeout 10m ./tests/e2e/...
+  go test -mod=readonly -v -count=1 -timeout 10m ./tests/e2e/...
 ```
 
 ## Relationship to Real Editor Acceptance
