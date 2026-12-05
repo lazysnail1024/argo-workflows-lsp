@@ -323,6 +323,8 @@ type lspClient struct {
 	hostReqs   []map[string]any
 	readerDone chan struct{}
 	closed     bool
+	exitCode   int
+	killProc   func()
 	serverReq  func(msg map[string]any) (any, error)
 }
 
@@ -357,6 +359,7 @@ func newInProcLSP(t *testing.T, roots []string, opts lspClientOpts) *lspClient {
 	}
 	go func() {
 		defer outW.Close()
+		defer inR.Close()
 		code := lsp.ServeWithOptions(inR, outW, stderrBuf, lsp.Options{
 			Render:    renderFn,
 			Trace:     opts.Trace,
@@ -405,7 +408,8 @@ func newSubprocessLSP(t *testing.T, roots []string, opts lspClientOpts) *lspClie
 	}
 	stderrBuf := &lockedBuffer{}
 	cmd.Stderr = stderrBuf
-	if err := cmd.Start(); err != nil {
+	killFn, err := startOwnedLSPProcess(cmd)
+	if err != nil {
 		t.Fatalf("start %s: %v", e2eBinary, err)
 	}
 	c := &lspClient{
@@ -414,6 +418,7 @@ func newSubprocessLSP(t *testing.T, roots []string, opts lspClientOpts) *lspClie
 		outReader:  outR,
 		stderrBuf:  stderrBuf,
 		proc:       cmd,
+		killProc:   killFn,
 		seq:        1,
 		incoming:   make(chan map[string]any, 512),
 		readerDone: make(chan struct{}),
@@ -797,14 +802,44 @@ func (c *lspClient) WorkRecords() []map[string]any {
 
 func (c *lspClient) Close() int {
 	if c.closed {
-		return 0
+		return c.exitCode
 	}
 	c.closed = true
+	if c.killProc != nil {
+		defer c.killProc()
+	}
+	if c.inprocDone != nil {
+		select {
+		case code := <-c.inprocDone:
+			_ = c.inWriter.Close()
+			select {
+			case <-c.readerDone:
+			case <-time.After(2 * time.Second):
+			}
+			c.exitCode = code
+			return code
+		default:
+		}
+	}
 	c.seq++
 	id := c.seq
-	_ = c.writeFrame(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown"})
+	guard := time.AfterFunc(3*time.Second, func() {
+		_ = c.inWriter.Close()
+		if c.killProc != nil {
+			c.killProc()
+		}
+	})
+	_ = c.writeFrame(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": map[string]any{}})
+	guard.Stop()
 	_, _ = c.Wait(func(m map[string]any) bool { return jsonIDEquals(m["id"], id) }, 5*time.Second)
+	guardExit := time.AfterFunc(3*time.Second, func() {
+		_ = c.inWriter.Close()
+		if c.killProc != nil {
+			c.killProc()
+		}
+	})
 	_ = c.writeFrame(map[string]any{"jsonrpc": "2.0", "method": "exit"})
+	guardExit.Stop()
 	_ = c.inWriter.Close()
 	if c.proc != nil {
 		done := make(chan error, 1)
@@ -813,23 +848,35 @@ func (c *lspClient) Close() int {
 		case err := <-done:
 			if err != nil {
 				if ee, ok := err.(*exec.ExitError); ok {
-					return ee.ExitCode()
+					c.exitCode = ee.ExitCode()
+				} else {
+					c.exitCode = -1
 				}
-				return -1
+			} else {
+				c.exitCode = 0
 			}
-			return 0
 		case <-time.After(5 * time.Second):
-			_ = c.proc.Process.Kill()
-			_ = c.proc.Wait()
-			return -1
+			if c.killProc != nil {
+				c.killProc()
+			} else {
+				_ = c.proc.Process.Kill()
+			}
+			<-done
+			c.exitCode = -1
+		}
+	} else {
+		select {
+		case code := <-c.inprocDone:
+			c.exitCode = code
+		case <-time.After(5 * time.Second):
+			c.exitCode = -1
 		}
 	}
 	select {
-	case code := <-c.inprocDone:
-		return code
-	case <-time.After(5 * time.Second):
-		return -1
+	case <-c.readerDone:
+	case <-time.After(2 * time.Second):
 	}
+	return c.exitCode
 }
 
 func jsonIDEquals(raw any, want int) bool {

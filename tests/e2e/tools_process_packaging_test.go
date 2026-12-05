@@ -303,6 +303,27 @@ func TestRealArgoAndHelmIntegration(t *testing.T) {
 	}
 }
 
+func canReuseCleanE2EBinary(binPath, wantHead string) bool {
+	if !testing.Short() || os.Getenv("ARGO_WORKFLOWS_E2E_BINARY") == "" || wantHead == "" {
+		return false
+	}
+	out, err := exec.Command("go", "version", "-m", binPath).Output()
+	if err != nil {
+		return false
+	}
+	settings := map[string]string{}
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		fields := strings.Split(line, "\t")
+		if len(fields) >= 3 && fields[1] == "build" {
+			if k, v, ok := strings.Cut(fields[2], "="); ok {
+				settings[k] = v
+			}
+		}
+	}
+	return settings["vcs"] == "git" && settings["vcs.revision"] == wantHead && settings["vcs.modified"] == "false"
+}
+
 func TestNativeBuildPackageAndRelease(t *testing.T) {
 	if os.Getenv("ARGO_WORKFLOWS_TEST_PACKAGING") != "1" {
 		t.Skip("set ARGO_WORKFLOWS_TEST_PACKAGING=1 to run native build/packaging verification")
@@ -314,11 +335,18 @@ func TestNativeBuildPackageAndRelease(t *testing.T) {
 	pkgDir := filepath.Join(workDir, "package")
 	srcTar := filepath.Join(workDir, "source.tar")
 
-	buildRoot := repoRoot
-	statusCmd := exec.Command("git", "status", "--porcelain", "--untracked-files=all")
-	statusCmd.Dir = repoRoot
-	if statusOut, err := statusCmd.Output(); err == nil && len(bytes.TrimSpace(statusOut)) > 0 {
-		// Uncommitted local checkout: verify packaging against a clean detached HEAD worktree.
+	headCmd := exec.Command("git", "rev-parse", "HEAD")
+	headCmd.Dir = repoRoot
+	headBytes, err := headCmd.Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD failed: %v", err)
+	}
+	headCommit := strings.TrimSpace(string(headBytes))
+
+	builtBin := e2eBinary
+	builtSHA := e2eBinarySHA256
+	if !canReuseCleanE2EBinary(e2eBinary, headCommit) {
+		// Always build in an isolated detached worktree so Windows linker maps never dirty repoRoot.
 		cleanTree := filepath.Join(workDir, "clean-head")
 		wtAdd := exec.Command("git", "worktree", "add", "--detach", cleanTree, "HEAD")
 		wtAdd.Dir = repoRoot
@@ -330,21 +358,22 @@ func TestNativeBuildPackageAndRelease(t *testing.T) {
 			wtRm.Dir = repoRoot
 			_, _ = wtRm.CombinedOutput()
 		})
-		buildRoot = cleanTree
-	}
 
-	// 1. devtool native-build (development mode for host platform).
-	bCmd := exec.Command(devtoolBin, "native-build", "--root", buildRoot, "--output", buildDir, "--platform", runtime.GOOS+"/"+runtime.GOARCH)
-	bOut, err := bCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("devtool native-build failed: %v\n%s", err, string(bOut))
-	}
-	var bRec struct {
-		Binary       string `json:"binary"`
-		BinarySHA256 string `json:"binarySha256"`
-	}
-	if err := json.Unmarshal(bOut, &bRec); err != nil || bRec.Binary == "" {
-		t.Fatalf("decode native-build output: %v (%s)", err, string(bOut))
+		// 1. devtool native-build (development mode for host platform).
+		bCmd := exec.Command(devtoolBin, "native-build", "--root", cleanTree, "--output", buildDir, "--platform", runtime.GOOS+"/"+runtime.GOARCH)
+		bOut, err := bCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("devtool native-build failed: %v\n%s", err, string(bOut))
+		}
+		var bRec struct {
+			Binary       string `json:"binary"`
+			BinarySHA256 string `json:"binarySha256"`
+		}
+		if err := json.Unmarshal(bOut, &bRec); err != nil || bRec.Binary == "" {
+			t.Fatalf("decode native-build output: %v (%s)", err, string(bOut))
+		}
+		builtBin = bRec.Binary
+		builtSHA = bRec.BinarySHA256
 	}
 
 	// 2. git archive HEAD + devtool package-native.
@@ -355,8 +384,8 @@ func TestNativeBuildPackageAndRelease(t *testing.T) {
 	}
 	srcSha := sha256File(t, srcTar)
 	pCmd := exec.Command(devtoolBin, "package-native",
-		"--binary", bRec.Binary,
-		"--sha256", bRec.BinarySHA256,
+		"--binary", builtBin,
+		"--sha256", builtSHA,
 		"--platform", runtime.GOOS+"/"+runtime.GOARCH,
 		"--source-archive", srcTar,
 		"--source-sha256", srcSha,
@@ -405,7 +434,7 @@ func TestNativeBuildPackageAndRelease(t *testing.T) {
 
 	// 3. Negative tamper control: wrong binary SHA-256 must be rejected by package-native.
 	badCmd := exec.Command(devtoolBin, "package-native",
-		"--binary", bRec.Binary,
+		"--binary", builtBin,
 		"--sha256", strings.Repeat("0", 64),
 		"--platform", runtime.GOOS+"/"+runtime.GOARCH,
 		"--source-archive", srcTar,

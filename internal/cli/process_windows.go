@@ -52,6 +52,9 @@ func startTool(cmd *exec.Cmd) (func(), error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x4}
 	cmd.Cancel = func() error {
 		cleanup()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		return nil
 	}
 	if e := cmd.Start(); e != nil {
