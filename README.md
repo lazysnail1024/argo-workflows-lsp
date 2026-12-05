@@ -76,7 +76,7 @@ source references cannot be renamed safely.
 
 Current-file diagnostics and proven local fixes can respond while the workspace
 index is still being built. Hover, completion and document symbols have a separate
-bounded request lane. See [current capabilities and boundaries](docs/architecture.md).
+bounded request lane.
 Installed releases use their recorded source commit; development capabilities do
 not imply that an older released binary contains them.
 
@@ -190,4 +190,4 @@ codes, see the [configuration reference](docs/configuration.md).
 Analysis is local: it does not access a cluster, execute controllers or render Helm
 implicitly. The alpha includes automated CLI/LSP and package checks; real Zed GUI
 acceptance is recorded separately. [Development and tests](DEVELOPMENT.md) ·
-[Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [MIT license](LICENSE)
+[Documentation](docs/README.md) · [MIT license](LICENSE)

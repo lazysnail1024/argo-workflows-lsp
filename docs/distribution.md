@@ -137,10 +137,9 @@ the saved-chart code action.
 
 A previous Windows activation failure occurred when moving a directory after
 executing its EXE. This was unrelated to YAML validation. A separately verified
-EXE selected with `serverPath` provides a workaround. See
-[lessons learned](lessons-learned.md) for the cause and runtime evidence limits.
+EXE selected with `serverPath` provides a workaround.
 
-See [CI](CI.md) for automated acceptance layers. The regular filesystem installer
+See [native.yml](../.github/workflows/native.yml) and [DEVELOPMENT.md](../DEVELOPMENT.md) for automated acceptance layers. The regular filesystem installer
 workflow uses a fixed published fixture; the separate post-publication workflow
 checks the exact newly published adapter. Neither proves GUI startup.
 WASI installer tests exercise real native probes and controlled Windows handles,
