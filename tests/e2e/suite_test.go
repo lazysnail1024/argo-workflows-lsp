@@ -843,8 +843,13 @@ func TestMultiVersionCatalogAndAuto(t *testing.T) {
 	assertE(t, testing.Short() || len(cold)+len(warm) == 146 && totalPairs == 1052, "full mode %d/%d", len(cold)+len(warm), totalPairs)
 	checkRelease := func(rt releaseTarget, useSubprocess bool) error {
 		ws := mkWS(t, pickE(rt.version != "auto", fmt.Sprintf("schemaVersion: 1\ntargetVersion: %q\n", rt.version), ""), "case.yaml", multiDoc(rt.version, rt.kinds))
-		ec, stdout, _ := runCLIInProc("check", "--root", ws, "--format", "json")
-		doE(useSubprocess, func() { ec, stdout, _ = runCLISubprocess(t, "", nil, "check", "--root", ws, "--format", "json") })
+		var ec int
+		var stdout []byte
+		if useSubprocess {
+			ec, stdout, _ = runCLISubprocess(t, "", nil, "check", "--root", ws, "--format", "json")
+		} else {
+			ec, stdout, _ = runCLIInProc("check", "--root", ws, "--format", "json")
+		}
 		var rep M
 		if ec != 0 || json.Unmarshal(stdout, &rep) != nil {
 			return fmt.Errorf("%s: exit=%d stdout=%s", rt.version, ec, stdout)

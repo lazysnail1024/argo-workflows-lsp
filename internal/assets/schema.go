@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -36,6 +37,8 @@ type (
 var (
 	compiledSchemas   sync.Map
 	schemaCompilation = make(chan struct{}, 1)
+	autoCompiler      *jsonschema.Compiler
+	autoDefs          = map[string]bool{}
 )
 
 func doIf(ok bool, fn func()) {
@@ -114,17 +117,100 @@ func CompileWithFieldPolicy(ctx context.Context, version, apiVersion, kind strin
 	if e := load(); e != nil {
 		return e.schema, e.preserve, nil
 	}
-	const schemaURL = "https://local.invalid/argo-schema.json"
-	doc, p, compiler := must(readDoc(ctx, file)), map[string]bool(nil), jsonschema.NewCompiler()
-	doIf(version != compat.DefaultVersion, func() { doc = must(compactSchema(ctx, doc)); p = collectPreservedUnknownFields(schemaURL, doc) })
-	compiler.DefaultDraft(jsonschema.Draft2020)
-	compiler.UseLoader(offlineLoader{})
-	check(compiler.AddResource(schemaURL, doc))
-	worktrace.Add(ctx, worktrace.SchemaCompiles, 1)
-	actual, _ := compiledSchemas.LoadOrStore(file, &compiledEntry{must(compiler.Compile(schemaURL)), p})
+	doc, p := must(readDoc(ctx, file)), map[string]bool(nil)
+	var compiled *jsonschema.Schema
+	if version == compat.DefaultVersion {
+		compiled = compileAuto(ctx, file, doc)
+	} else {
+		const schemaURL = "https://local.invalid/argo-schema.json"
+		doc = must(compactSchema(ctx, doc))
+		p = collectPreservedUnknownFields(schemaURL, doc)
+		compiler := jsonschema.NewCompiler()
+		compiler.DefaultDraft(jsonschema.Draft2020)
+		compiler.UseLoader(offlineLoader{})
+		check(compiler.AddResource(schemaURL, doc))
+		worktrace.Add(ctx, worktrace.SchemaCompiles, 1)
+		compiled = must(compiler.Compile(schemaURL))
+	}
+	actual, _ := compiledSchemas.LoadOrStore(file, &compiledEntry{compiled, p})
 	check(ctx.Err())
 	e := actual.(*compiledEntry)
 	return e.schema, e.preserve, nil
+}
+func walkSchemaChildren(node M, visit func(any) any) {
+	for k, val := range node {
+		switch k {
+		case "properties", "patternProperties", "dependentSchemas":
+			m, _ := val.(M)
+			for mk, c := range m {
+				m[mk] = visit(c)
+			}
+		case "items", "additionalProperties", "not", "contains", "propertyNames", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema":
+			node[k] = visit(val)
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			list, _ := val.([]any)
+			for i, c := range list {
+				list[i] = visit(c)
+			}
+		}
+	}
+}
+func compileAuto(ctx context.Context, file string, doc M) *jsonschema.Schema {
+	if autoCompiler == nil {
+		autoCompiler = jsonschema.NewCompiler()
+		autoCompiler.DefaultDraft(jsonschema.Draft2020)
+		autoCompiler.UseLoader(offlineLoader{})
+	}
+	defs, _ := doc["$defs"].(M)
+	addRes := func(u string, d M) {
+		var exists *jsonschema.ResourceExistsError
+		if err := autoCompiler.AddResource(u, d); err != nil && !errors.As(err, &exists) {
+			check(err)
+		}
+	}
+	var rewrite func(any) []string
+	rewrite = func(v any) (deps []string) {
+		node, ok := v.(M)
+		if !ok {
+			return nil
+		}
+		if ref, ok := node["$ref"].(string); ok && strings.HasPrefix(ref, "#/$defs/") {
+			k := strings.TrimPrefix(ref, "#/$defs/")
+			node["$ref"] = "https://local.invalid/defs/" + k + ".json"
+			deps = append(deps, k)
+		}
+		walkSchemaChildren(node, func(c any) any { deps = append(deps, rewrite(c)...); return c })
+		return deps
+	}
+	visiting := map[string]bool{}
+	var compileDef func(string)
+	compileDef = func(k string) {
+		if autoDefs[k] || visiting[k] {
+			return
+		}
+		check(ctx.Err())
+		visiting[k] = true
+		raw, _ := defs[k].(M)
+		if raw == nil {
+			return
+		}
+		for _, dep := range rewrite(raw) {
+			compileDef(dep)
+		}
+		u := "https://local.invalid/defs/" + k + ".json"
+		raw["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+		addRes(u, raw)
+		must(autoCompiler.Compile(u))
+		autoDefs[k] = true
+	}
+	delete(doc, "$defs")
+	for _, dep := range rewrite(doc) {
+		compileDef(dep)
+	}
+	u := "https://local.invalid/auto/" + file
+	addRes(u, doc)
+	worktrace.Add(ctx, worktrace.SchemaCompiles, 1)
+	return must(autoCompiler.Compile(u))
 }
 func compactSchema(ctx context.Context, doc M) (res M, err error) {
 	if err = ctx.Err(); err != nil || doc["$schema"] != "https://json-schema.org/draft/2020-12/schema" {
@@ -157,22 +243,7 @@ func compactSchema(ctx context.Context, doc M) (res M, err error) {
 		if !ok {
 			return v
 		}
-		for k, val := range node {
-			switch k {
-			case "properties", "patternProperties", "dependentSchemas":
-				m, _ := val.(M)
-				for mk, c := range m {
-					m[mk] = intern(c, false)
-				}
-			case "items", "additionalProperties", "not", "contains", "propertyNames", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema":
-				node[k] = intern(val, false)
-			case "allOf", "anyOf", "oneOf", "prefixItems":
-				list, _ := val.([]any)
-				for i, c := range list {
-					list[i] = intern(c, false)
-				}
-			}
-		}
+		walkSchemaChildren(node, func(c any) any { return intern(c, false) })
 		if payload := must(json.Marshal(node)); !root && len(payload) >= 160 {
 			sum := sha256.Sum256(payload)
 			key := hex.EncodeToString(sum[:])

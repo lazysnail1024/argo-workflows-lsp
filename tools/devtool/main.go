@@ -40,8 +40,11 @@ type (
 	toolErr        struct{ err error }
 	pinnedToolSpec struct{ Name, Version, URL, SHA256, Member, RelOut string }
 	winRuntimeSpec struct {
-		Distribution, ArchiveURL, ArchiveSHA256 string
-		RuntimeFiles, LegalFiles                map[string]string
+		Distribution  string            `json:"distribution"`
+		ArchiveURL    string            `json:"archiveURL"`
+		ArchiveSHA256 string            `json:"archiveSHA256"`
+		RuntimeFiles  map[string]string `json:"runtimeFiles"`
+		LegalFiles    map[string]string `json:"legalFiles"`
 	}
 	packageResult struct {
 		Folder       string `json:"folder"`
