@@ -963,7 +963,7 @@ func cmdReleaseCollect(args []string) {
 	sourceHash, expectedSource := sourceInventory(root, commit, filepath.Join(tmpDir, "source.tar"))
 	seenPlats, allFiles := map[string]bool{}, map[string][]byte{}
 	for _, recPath := range records {
-		rec := readJSON[obj](recPath, 4*1024*1024)
+		rec := readJSON[obj](recPath, 32*1024*1024)
 		plat, binAsset, arcAsset, parentDir := fmt.Sprint(rec["platform"]), fmt.Sprint(rec["binaryAsset"]), fmt.Sprint(rec["archiveAsset"]), filepath.Dir(recPath)
 		expectedNames, actualNames, current := map[string]bool{binAsset: true, arcAsset: true, filepath.Base(recPath): true}, map[string]bool{}, map[string][]byte{}
 		require(!seenPlats[plat], "duplicate platform: %s", plat)
@@ -1063,7 +1063,7 @@ func cmdVerifyReports(args []string) {
 		records := must(filepath.Glob(filepath.Join(fl["assets"], "*", "release-*.json")))
 		require(len(records) == len(supportedPlatforms), "expected %d staged records", len(supportedPlatforms))
 		each(records, func(recPath string) {
-			rec := readJSON[struct{ Platform, BinarySHA256 string }](recPath, 4*1024*1024)
+			rec := readJSON[struct{ Platform, BinarySHA256 string }](recPath, 32*1024*1024)
 			rep, ok := seen[rec.Platform]
 			require(ok && rep.BinarySHA256 == rec.BinarySHA256, "E2E/release binary mismatch for %s", rec.Platform)
 		})
