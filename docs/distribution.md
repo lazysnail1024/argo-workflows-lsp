@@ -43,7 +43,7 @@ skipped or failed installations; it does not launch the Zed GUI.
 
 ## Install, upgrade and roll back
 
-See the [README](../README.md) for installation. Close Zed, run the platform
+See [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows#installation) for Zed installation. Close Zed, run the platform
 installer and restart Zed. Running it again upgrades the installation. Precompiled
 ZIP installation needs neither Go nor Rust.
 
