@@ -16,9 +16,17 @@ import (
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
 func assertA(t *testing.T, cond bool, format string, args ...any) {
 	t.Helper()
-	doIf(!cond, func() { t.Fatalf(format, args...) })
+	if !cond {
+		t.Fatalf(format, args...)
+	}
 }
 func compileDoc(t *testing.T, doc M) *jsonschema.Schema {
 	t.Helper()
