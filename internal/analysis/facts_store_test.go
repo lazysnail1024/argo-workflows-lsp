@@ -19,6 +19,12 @@ const (
 	summaryLibrary = "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata: {name: library, namespace: argo}\nspec:\n  templates:\n    - name: run\n      container: {image: alpine}\n"
 )
 
+func amust[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
 func assertT(tb testing.TB, ok bool, format string, args ...any) {
 	tb.Helper()
 	doIf(!ok, func() { tb.Fatalf(format, args...) })

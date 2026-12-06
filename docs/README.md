@@ -9,4 +9,4 @@
 | Native and adapter distribution, offline installation, and recovery | [Distribution](distribution.md) |
 | Multi-root and workspace behavior in Zed | [Zed Workspaces](zed-workspaces.md) |
 
-The hash-locked [toolkit contract](../contracts/toolkit-design-6.md), [implementation lock](../contracts/toolkit.lock.json), and [native release notes](native-release-notes.md) are machine-consumed build and release inputs.
+The hash-locked [toolkit contract](../contracts/toolkit-design-8.md), [implementation lock](../contracts/toolkit.lock.json), and [native release notes](native-release-notes.md) are machine-consumed build and release inputs.

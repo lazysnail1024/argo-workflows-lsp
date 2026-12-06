@@ -1,13 +1,14 @@
-# Argo Workflows language server - 0.0.1-alpha.5
+# Argo Workflows language server - 0.0.1-alpha.6
 
-This alpha adopts `k8s-crd-toolkit` `v0.0.1-alpha.2` (`toolkit-design-6`) and packages the analysis explanation, unbound resource candidate inspection, saved Helm render profile, local definition recovery, and startup/query performance improvements merged since `0.0.1-alpha.4`, while retaining automatic compatibility across Argo Workflows 3.0.0-4.1.6.
+This alpha adopts `k8s-crd-toolkit` `v0.0.1-alpha.5` (`toolkit-design-8`), completes the standalone Go repository transition with a pure-Go test/release harness, and ships major architectural, performance, and observability improvements merged since `0.0.1-alpha.5`, while retaining automatic compatibility across Argo Workflows 3.0.0-4.1.6.
 
-- Upgraded `github.com/lazysnail1024/k8s-crd-toolkit` from `toolkit-design-5` (`v0.0.0-20261112033740-db4adba0093e`) to published `v0.0.1-alpha.2` (`toolkit-design-6`), adopting bounded OS-thread-pinned native parser workers, slice yielding, cancellation at admission, and strict YAML projection/query optimizations.
-- Added current-buffer analysis and safe-edit refusal explanations, plus modeled version-candidate explanations with pinned rule provenance.
-- Added unbound `WorkflowTemplate` reference-candidate inspection and opening actions using fresh owner-proof checks without changing definition, reference, rename, or quick-fix identity rules.
-- Added saved Helm render profiles (`--profile`), verified `render-cache` listing and owned-directory cleanup, and conservative local template definition recovery after incomplete YAML tails.
-- Restored current open-document parsing facts before queries, reused compiled-schema unknown-field policy metadata, replaced polling timers with event-driven readiness/debounce wakeups, and rechecked configuration at edit delivery.
+- Upgraded `github.com/lazysnail1024/k8s-crd-toolkit` from `v0.0.1-alpha.2` (`toolkit-design-6`) to `v0.0.1-alpha.5` (`toolkit-design-8`) and enabled `schemacompile.Options{DeduplicateSubtrees: true}` for embedded CRD schemas, paired with fast embedded catalog decoding in `compat`, dramatically reducing cold schema compilation time and allocations.
+- Extracted the Zed editor adapter to its own repository (`lazysnail1024/zed-argo-workflows`), dropped vendored sources and raw schema duplicates in favor of `-mod=readonly`, replaced Python test/release scripts with the pure-Go `tools/devtool` harness, and enforced repository invariants via `devtool lint-repo`.
+- Split monolithic Go packages (`internal/analysis`, `internal/lsp`, `internal/cli`, `internal/workspace`) into focused domain files and eliminated all `panic`/`recover` business control flow across production packages in favor of standard Go error chains.
+- Added explicit LSP subsystem lifecycle management (`Lifecycle` + ordered start/rollback/reverse close) and a concurrency-safe slow-operation watchdog (`worktrace.Monitor`).
+- Added zero-dependency structured logging (`internal/applog`, controlled via `--log-level` or `ARGO_WORKFLOWS_LS_LOG_LEVEL`, defaulting to `off`), optional CLI `--cpuprofile`/`--memprofile` flags, strongly typed CLI/LSP report payloads, and structured `schemaVersion: 1` deprecation notices (`CONFIG_SCHEMA_V1_DEPRECATED`) in `explain-config`.
+- Added CGO vs `purego` build tags (`internal/buildinfo`) and exposed `goVersion`, `parserBackend`, `cgoEnabled`, and `buildTags` in `version --json`.
 
-Native executables and archives cover Linux amd64/arm64, macOS amd64/arm64, and Windows amd64, with license/source provenance and `SHA256SUMS`. The independent Zed adapter release `zed-v0.0.1-alpha.6` pins native `v0.0.1-alpha.5` in a follow-up adapter release after native assets are published.
+Native executables and archives cover Linux amd64/arm64, macOS amd64/arm64, and Windows amd64, with license/source provenance and `SHA256SUMS`. The independent Zed adapter (`lazysnail1024/zed-argo-workflows`) pins this native release separately after native assets are published.
 
-Use the Helm extension for Helm syntax; see the README for one-time language associations and known source-navigation limits. Separate visible roots remain separate indexes in Zed 1.28.1; open a common parent for cross-repository navigation. This remains an alpha, not a Zed extension-store publication.
+Use the Helm extension for Helm syntax; see the README for one-time language associations and known source-navigation limits. Separate visible roots remain separate indexes in Zed; open a common parent for cross-repository navigation. This remains an alpha pre-release.
