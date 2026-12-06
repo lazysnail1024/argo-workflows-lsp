@@ -4,7 +4,7 @@
 
 | Component | Source version | Distribution |
 | --- | --- | --- |
-| Native Go LSP/CLI | [VERSION](../VERSION): `0.0.1-alpha.5` (`lazysnail1024/argo-workflows-lsp`) | Platform binaries, archives, provenance and `SHA256SUMS` under `v<VERSION>` |
+| Native Go LSP/CLI | [VERSION](../VERSION): `0.0.1-alpha.6` (`lazysnail1024/argo-workflows-lsp`) | Platform binaries, archives, provenance and `SHA256SUMS` under `v<VERSION>` |
 | Zed adapter | [`extension.toml`](https://github.com/lazysnail1024/zed-argo-workflows/blob/main/extension.toml) (`lazysnail1024/zed-argo-workflows`) | Precompiled ZIP, identity record and `SHA256SUMS` under `v<VERSION>` |
 | Adapter native server | [`native-server-version`](https://github.com/lazysnail1024/zed-argo-workflows/blob/main/native-server-version) | Pinned native release from `lazysnail1024/argo-workflows-lsp` |
 
