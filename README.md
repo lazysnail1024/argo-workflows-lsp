@@ -1,193 +1,106 @@
-# Argo Workflows language server
+# argo-workflows-lsp
 
-Local YAML diagnostics, completion, hover, navigation and safe edits for Argo Workflows.
-The Go language server works independently; the Zed extension is a thin adapter.
+[![Native LSP acceptance](https://github.com/lazysnail1024/argo-workflows-lsp/actions/workflows/native.yml/badge.svg)](https://github.com/lazysnail1024/argo-workflows-lsp/actions/workflows/native.yml)
+[![Release](https://img.shields.io/github/v/release/lazysnail1024/argo-workflows-lsp?include_prereleases)](https://github.com/lazysnail1024/argo-workflows-lsp/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Alpha:** the bundled catalog covers **3.0.0–4.1.6**, including the stable patch
-releases recorded in that offline inventory. All eight official CRDs are covered. No project configuration or
-target version is needed.
+Offline Language Server Protocol (LSP) server and static-analysis CLI for **Argo Workflows** (`argo-workflows-ls`).
 
-## Install in Zed
+Provides local YAML diagnostics, deep workflow semantics, Expr template-variable validation, schema completion, hover documentation, cross-file navigation, safe refactoring, and explicit Helm chart validation across all eight official Argo Workflows CRDs—with zero cluster access required.
 
-Close Zed, then run one command:
+> **Using Zed?** Install the precompiled Zed extension from [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows).
 
-Linux / macOS:
+## Showcase: What `argo-workflows-ls` Catches
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/lazysnail1024/zed-argo-workflows/main/install.sh | sh
-```
-
-Windows (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/lazysnail1024/zed-argo-workflows/main/install.ps1 | iex
-```
-
-Restart Zed and open a project containing Argo Workflows YAML. **Run the same
-command to upgrade.** The installer verifies the release ZIP against
-`SHA256SUMS`, preserves one previous installation for rollback, and leaves
-Zed's native-server cache alone. The standalone Zed extension and its installer
-scripts live in [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows).
-
-This precompiled package needs **no Rust or Go installation**. The native download
-supports Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. This is a manual
-alpha installation; the extension is not yet in the Zed extension store.
-
-[Versions, rollback, offline installation and troubleshooting](docs/distribution.md).
-The native server, adapter and adapter native pin are versioned independently;
-check `argo-workflows-ls version --json` when comparing an installation with main.
-
-## Try it
-
-Save this as `example.yaml`:
+Given a DAG workflow with a typo in `dependencies`:
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
 kind: Workflow
 metadata:
-  name: hello
+  name: demo
 spec:
   entrypoint: main
   templates:
-    - name: main
+    - name: worker
       container:
         image: alpine:3.20
-        command: [echo]
-        args: [hello]
+    - name: main
+      dag:
+        tasks:
+          - name: build
+            template: worker
+          - name: deploy
+            template: worker
+            dependencies: [buil]
 ```
 
-Hover a field or request completion inside `spec`. Change
-`entrypoint: main` to
-`entrypoint: missing` to check diagnostics, then restore it.
+Running `argo-workflows-ls check --root . --format human` reports:
 
-The default compatibility mode accepts content supported by a version in the
-window. It does not guess your cluster version. An existing explicit `targetVersion`
-still requests strict checking; remove that key to restore automatic compatibility.
-[Version behavior and advanced configuration](docs/configuration.md).
-
-## Navigation and safe edits
-
-The current source supports definition/references, workspace symbols, local
-template/name edits and static WorkflowTemplate/ClusterWorkflowTemplate resource
-renames. Cross-file resource renames require a complete scope with `closed`
-reference policy, a known namespace for namespaced resources, a unique definition,
-and every affected file open with a client version. Dynamic, shared or ambiguous
-source references cannot be renamed safely.
-
-Current-file diagnostics and proven local fixes can respond while the workspace
-index is still being built. Hover, completion and document symbols have a separate
-bounded request lane.
-Installed releases use their recorded source commit; development capabilities do
-not imply that an older released binary contains them.
-
-Use **Argo Workflows: explain current analysis** from the file's code actions to
-inspect the current buffer, owning root and scope, and separate document/workspace
-completeness. At a symbol it also explains whether Rename is available, why it is
-refused, and which affected file to open. An empty reference result is explicitly
-marked incomplete when the selected scope or binding cannot be proven. The action
-is read-only; it never changes namespaces or reference policy. Clients without
-versioned edit support can still request the explanation.
-
-For the saved input, run `argo-workflows-ls explain-config --root . --file example.yaml`.
-Its `analysis.inputIdentity.source` is `disk`; the editor uses `buffer` and includes
-the current document version and content hash. This distinction matters for
-unsaved edits and configuration buffers.
-
-The same explicit explanation includes **candidates under modeled static
-constraints** for each YAML resource: whole-release schema candidates, candidates
-allowed by the modeled rules, their intersection, and versioned exclusion reasons.
-The message shows counts and range endpoints; the structured response retains exact
-versions and source locations. Dynamic or unresolved areas remain unknown, and
-controller execution and admission are outside this model. This does not change
-the existing `auto` diagnostic policy. See [version explanation and provenance](docs/multi-version-support.md).
-
-## Helm charts
-
-Install Zed's Helm extension for Helm syntax and Helm language-server features.
-If Zed classifies your charts as YAML, add one-time **global** settings with globs
-adapted to your actual chart directories:
-
-```json
-{
-  "file_types": {"Helm": ["**/charts/*/templates/**/*.yaml", "**/charts/*/templates/**/*.yml"]},
-  "languages": {"Helm": {"language_servers": ["helm", "argo-workflows-ls", "..."]}}
-}
+```text
+file:///.../workflow.yaml:18:28: WF_DEPENDENCY_MISSING DAG task does not exist: buil
 ```
 
-Do not use `**/templates/**`: ordinary repositories can have unrelated template
-folders. If both Argo extensions are installed, add `argocd-ls` to that list too.
-These editor language associations are separate from product configuration.
+In addition to `WF_DEPENDENCY_MISSING`, the analyzer catches missing local templates (`WF_LOCAL_TEMPLATE_MISSING`), missing required input parameters (`WF_ARGUMENT_MISSING`), DAG dependency cycles (`WF_DAG_CYCLE`), duplicate template/task/parameter names (`WF_DUPLICATE_SYMBOL`), invalid `depends` syntax and version-gated task results (`WF_DEPENDS_SYNTAX`), undeclared expression references (`WF_REFERENCE_SCOPE`), and unresolved/ambiguous cross-file `templateRef` targets (`WF_TEMPLATE_REF_UNRESOLVED` / `WF_TEMPLATE_REF_AMBIGUOUS`).
 
-Ordinary YAML in `templates/` keeps normal Workflows diagnostics, hover and navigation.
-Actual Helm source offers limited **Go to Definition** for literal template names,
-local templates, `templateRef` targets in the same chart and literal escaped Argo
-tags such as ``{{ `{{workflow.parameters.message}}` }}``. Positions refer to
-the original source, including UTF-16 and CRLF. Simple scalar `.Values`, `.Release`
-and `.Chart` expressions (optionally `| quote`) are treated as unknown values.
+## Capabilities
 
-This does not evaluate Helm: `if`, `range`, `include`, other helpers, multiline
-actions and non-ASCII action bodies decline source navigation. Dynamic resource
-names do not bind. Helm source does not receive schema success, completion,
-references or rename from this server; unsupported queries return empty results.
+| Area | What Is Supported |
+| --- | --- |
+| **Offline CRD Catalog** | **146 bundled Argo Workflows releases (`3.0.0` - `4.1.6`)** covering all **8 official CRDs** (`Workflow`, `WorkflowTemplate`, `ClusterWorkflowTemplate`, `CronWorkflow`, `WorkflowEventBinding`, `WorkflowTaskSet`, `WorkflowTaskResult`, `WorkflowArtifactGCTask`). Default `auto` mode validates against complete supported releases; exact `targetVersion` pinning is optional. |
+| **Workflow Semantics** | Full static analysis on `Workflow`, `WorkflowTemplate`, `ClusterWorkflowTemplate`, and `CronWorkflow`: local templates, `steps` & `dag` dependency graphs, loop-result constraints (`AnySucceeded`/`AllFailed`), template inheritance, and Expr AST variable checks (never executing expressions). |
+| **Editor Intelligence** | Compiled-schema field & enum completion, hover docs, document symbols, paginated workspace symbols, Go to Definition & Find References across local templates and cross-file `templateRef`/`workflowTemplateRef` targets. |
+| **Safe Edits & Rename** | Versioned Quick Fixes for schema typos, enum values, missing templates, and version pins; local template/parameter/step/task Rename; verified cross-file `WorkflowTemplate` & `ClusterWorkflowTemplate` Rename (requires closed complete scope, known namespace, unique exact origins, and versioned open buffers). |
+| **Helm Charts** | Plain YAML under chart `templates/` gets full analysis. Raw Helm templates support conservative Go to Definition on literal template names and escaped Argo tags. Explicit Helm 3/4 chart rendering runs only on `render-check` or the editor's saved-chart code action (with optional `renderProfiles`). |
+| **Analysis & Version Explanations** | Read-only `argo-workflows/explainAnalysis` (and `explain-config`) showing owning root/scope, document vs workspace completeness, rename refusal reasons, and compatible release candidates under modeled static rules. |
 
-To validate rendered output, save your chart buffers, run **editor: toggle code
-actions** from the command palette, then choose
-**Argo Workflows: render and check saved chart** on a Workflow template. It runs
-only when selected, uses Helm from `PATH`, opens generated YAML when the editor
-supports it, and reports the check exit code. No `.zed/tasks.json` or product configuration is needed. It never
-runs on save. Helm 3 and 4 are accepted; chart `values.yaml` is loaded by Helm.
+## CLI Commands & Configuration
 
-The source action requires the conservative source projection to recognize an
-Argo Workflows resource. Some valid Helm source patterns, including an unquoted
-scalar concatenating multiple actions with a literal dash, cannot be recognized
-and receive no action. The explicit CLI render command remains available for
-those charts; this source-recognition limit does not mean Helm rejects them.
+| Command | Purpose |
+| --- | --- |
+| `argo-workflows-ls serve --stdio` | Start the JSON-RPC 2.0 LSP server over stdio |
+| `argo-workflows-ls check [--root DIR] [--format human\|json]` | Run offline schema and workflow semantic diagnostics |
+| `argo-workflows-ls explain-config [--root DIR] [--file FILE]` | Inspect effective `.argo-workflows-ls.yaml`, scopes, and modeled compatibility |
+| `argo-workflows-ls render-check [--profile NAME] [--file FILE]` | Explicitly render a Helm chart and validate generated YAML |
+| `argo-workflows-ls render-cache [--remove DIR]` | List or safely remove verified generated render directories |
+| `argo-workflows-ls lint-official --argo-binary PATH` | Compare local workspace findings against an explicit `argo` CLI binary |
+| `argo-workflows-ls version --json` | Print server version, source commit, catalog hash, and supported releases |
 
-The same explicit operation is available in a terminal:
+Optional project configuration (`.argo-workflows-ls.yaml`):
 
-```sh
-argo-workflows-ls render-check --file charts/example/templates/workflow.yaml
-# Or run inside a chart (including its templates directory):
-argo-workflows-ls render-check
+```yaml
+schemaVersion: 2
+targetVersion: "auto" # or an exact release such as "3.6.0"
+defaultNamespace: argo
+referencePolicy: closed
+scopes:
+  - name: workflows
+    include: ["workflows/**"]
 ```
 
-The nearest ancestor `Chart.yaml` is selected. `--chart`, `--helm-binary`, `--values`,
-`--output`, release/namespace and capability flags remain available. Each default
-output gets a fresh directory under the user cache, outside the chart, with rendered
-YAML, Helm stdout/stderr and provenance. Diagnostics point to generated YAML;
-source files are unchanged. Configuration schema `2` adds named `renderProfiles`
-with ordered root-relative values files and fixed release, namespace and
-capability settings. Select the matching named source action or run
-`render-check --root . --profile dev`; the default action remains available.
-Both paths recheck saved inputs before execution and refuse stale actions.
+## Scope & Non-Goals
 
-Run `render-cache` to list generated entries and
-`render-cache --remove /absolute/generated/directory` to remove one verified
-owned inventory. Changed files and custom `--output` directories are preserved.
-Failures and cancellation retain raw evidence. See the
-[profile and cleanup contract](docs/configuration.md#saved-render-profiles-and-generated-cache)
-for the configuration shape, scope rules and refusal/recovery behavior.
+- **100% local and offline:** never connects to a Kubernetes cluster, never runs workflow controllers, never evaluates dynamic expressions, and never invokes Helm implicitly on open or save.
+- **Explicit safety boundaries:** non-Workflows YAML is ignored; dynamic, aliased, merged, or ambiguous source origins never receive unsafe edits.
 
-Open a common parent folder to navigate across multiple Git repositories in one
-Workflows index. In Zed 1.28.1, folders added as separate visible roots remain
-separate indexes; adding folders to the same window does not merge their scopes.
-See [Zed workspaces and multiple repositories](docs/zed-workspaces.md) for parent
-configuration, root/scope boundaries and the current-buffer explanation.
+## Ecosystem
 
-## Standalone CLI / other editors
+| Repository | Role |
+| --- | --- |
+| [`lazysnail1024/argo-workflows-lsp`](https://github.com/lazysnail1024/argo-workflows-lsp) | Standalone Go language server & CLI for Argo Workflows (this repo) |
+| [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows) | Precompiled Zed editor extension & installer for Argo Workflows |
+| [`lazysnail1024/argocd-lsp`](https://github.com/lazysnail1024/argocd-lsp) | Standalone Go language server & CLI for Argo CD |
+| [`lazysnail1024/zed-argocd`](https://github.com/lazysnail1024/zed-argocd) | Precompiled Zed editor extension & installer for Argo CD |
+| [`lazysnail1024/k8s-crd-toolkit`](https://github.com/lazysnail1024/k8s-crd-toolkit) | Shared Go core library (snapshots, YAML CST/projection, schema queries, index) |
 
-Download your platform archive from the [LSP alpha release](https://github.com/lazysnail1024/argo-workflows-lsp/releases/tag/v0.0.1-alpha.5),
-extract it, and run:
+## Documentation & Development
 
-```sh
-argo-workflows-ls check --root . --format json
-argo-workflows-ls serve --stdio
-```
+- [Configuration & `.argo-workflows-ls.yaml`](docs/configuration.md)
+- [Multi-version CRD catalog & modeled rules](docs/multi-version-support.md)
+- [Zed multi-root workspaces](docs/zed-workspaces.md)
+- [Distribution, releases & troubleshooting](docs/distribution.md)
+- [Contributor build, lint & test guide](DEVELOPMENT.md) · [Documentation index](docs/README.md) · [Pinned toolkit contract](contracts/toolkit-design-6.md)
 
-For scopes, namespace assumptions, target precedence, CLI report fields and exit
-codes, see the [configuration reference](docs/configuration.md).
+## License
 
-Analysis is local: it does not access a cluster, execute controllers or render Helm
-implicitly. The alpha includes automated CLI/LSP and package checks; real Zed GUI
-acceptance is recorded separately. [Development and tests](DEVELOPMENT.md) ·
-[Documentation](docs/README.md) · [MIT license](LICENSE)
+[MIT](LICENSE). Embedded CRD schemas and Go dependencies retain their upstream licenses.
