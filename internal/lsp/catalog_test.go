@@ -32,6 +32,28 @@ const (
 	testCfgClosed = "schemaVersion: 1\ntargetVersion: '3.6.0'\nreferencePolicy: closed\n"
 )
 
+func lmust[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+func doIf(ok bool, fn func()) {
+	if ok {
+		fn()
+	}
+}
+func pick[T any](c bool, a, b T) T {
+	if c {
+		return a
+	}
+	return b
+}
+func setIf[T any](p *T, ok bool, v T) {
+	if ok {
+		*p = v
+	}
+}
 func okL(t *testing.T, err error)        { t.Helper(); assertL(t, err == nil, "%v", err) }
 func uriL(t *testing.T, p string) string { t.Helper(); return lmust(fileuri.FromPath(p)) }
 func assertL(t *testing.T, ok bool, format string, args ...any) {
@@ -410,10 +432,10 @@ func TestSymbolQueryKeepsDisplayKindsOrderAndCap(t *testing.T) {
 	items, proofs, err := c.workspaceSymbols(context.Background(), "", workspaceSymbolWorkLimit)
 	assertL(t, err == nil && len(items) == workspaceSymbolLimit && c.valid(proofs), "bounded query failed")
 	for n, it := range items {
-		assertL(t, it["name"] == names[n] && it["kind"] == 13 && it["containerName"] == "template \u00b7 parameter", "order/kind drift at %d", n)
+		assertL(t, it.Name == names[n] && it.Kind == 13 && it.ContainerName == "template \u00b7 parameter", "order/kind drift at %d", n)
 	}
 	items, _, err = c.workspaceSymbols(context.Background(), "last-parameter", workspaceSymbolWorkLimit)
-	assertL(t, err == nil && len(items) == 1 && items[0]["name"] == "last-parameter", "late match hidden")
+	assertL(t, err == nil && len(items) == 1 && items[0].Name == "last-parameter", "late match hidden")
 }
 func TestSymbolQueryCursorDoesNotRetainRemovedIdentity(t *testing.T) {
 	c := symbolCatalog()

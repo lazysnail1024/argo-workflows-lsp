@@ -60,7 +60,7 @@ For this cross-file operation, select the resource name in `templateRef.name`,
 `templateRef.template` or `spec.templates[].name`. Those positions can support
 Definition while the local Rename model refuses them; such a refusal alone does
 not demonstrate a scope-isolation guard. The dispatch and resource proof are in
-[internal/analysis/analysis.go](../internal/analysis/analysis.go).
+[internal/analysis/rename.go](../internal/analysis/rename.go).
 
 See the [configuration reference](configuration.md) for strict keys, target
 precedence and render profiles. Opening a broad parent can increase discovery
@@ -82,7 +82,7 @@ worktrees or sends those changes to an existing process.
 
 The executable membership rules are in
 [workspace configuration and disk discovery](../internal/workspace/config.go) and
-[catalog ownership](../internal/lsp/lsp.go):
+[catalog ownership](../internal/lsp/catalog.go):
 
 - The product reads `.argo-workflows-ls.yaml` at each root it owns. Opening the
   common parent does not recursively load a second configuration from every

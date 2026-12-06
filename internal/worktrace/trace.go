@@ -50,7 +50,12 @@ type (
 	}
 )
 
-func pick[T any](c bool, a, b T) T { return map[bool]T{true: a, false: b}[c] }
+func pick[T any](c bool, a, b T) T {
+	if c {
+		return a
+	}
+	return b
+}
 func doIf(ok bool, fn func()) {
 	if ok {
 		fn()
@@ -64,14 +69,23 @@ func spanOf(ctx context.Context) *Span {
 	return s
 }
 func Add(ctx context.Context, c Counter, n int64) {
-	doIf(n != 0, func() { spanOf(ctx).withLock(func(s *Span) { s.add(c, n) }) })
+	if n == 0 {
+		return
+	}
+	if s := spanOf(ctx); s != nil {
+		s.mu.Lock()
+		s.add(c, n)
+		s.mu.Unlock()
+	}
 }
 func Inc(ctx context.Context, cs ...Counter) {
-	spanOf(ctx).withLock(func(s *Span) {
+	if s := spanOf(ctx); s != nil {
+		s.mu.Lock()
 		for _, c := range cs {
 			s.add(c, 1)
 		}
-	})
+		s.mu.Unlock()
+	}
 }
 func Parse(ctx context.Context, purpose Counter, bytes int) {
 	if s := spanOf(ctx); s != nil {
@@ -84,7 +98,12 @@ func Parse(ctx context.Context, purpose Counter, bytes int) {
 	}
 }
 func SchemaQuery(ctx context.Context, op Counter) { Inc(ctx, SchemaQueries, op) }
-func Now(ctx context.Context) time.Time           { return pick(spanOf(ctx) != nil, time.Now(), time.Time{}) }
+func Now(ctx context.Context) time.Time {
+	if spanOf(ctx) != nil {
+		return time.Now()
+	}
+	return time.Time{}
+}
 func Elapsed(ctx context.Context, c Counter, s time.Time) {
 	doIf(!s.IsZero(), func() { Add(ctx, c, time.Since(s).Nanoseconds()) })
 }

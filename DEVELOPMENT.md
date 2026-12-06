@@ -10,7 +10,7 @@ go build -mod=readonly -o build/argo-workflows-ls ./cmd/argo-workflows-ls
 go vet -mod=readonly ./cmd/... ./internal/... ./tools/... ./tests/...
 go run -mod=readonly ./tools/devtool lint-repo
 go run -mod=readonly ./tools/devtool check-modeled-rules --source-dir compat/upstream/semantic
-go test -mod=readonly -race -count=1 ./internal/analysis ./internal/assets ./internal/cli ./internal/lsp ./internal/workspace ./tools/...
+go test -mod=readonly -race -count=1 ./internal/... ./tools/...
 go test -mod=readonly -race -short -count=1 -timeout 10m ./tests/e2e/...
 ```
 
@@ -32,6 +32,6 @@ ARGO_WORKFLOWS_E2E_REPORT="$PWD/artifacts/local/e2e-report.json" \
 ## Release identity and contracts
 
 - Release version check: `go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"`
-- Hash-locked toolkit dependency contract: [contracts/toolkit.lock.json](contracts/toolkit.lock.json) and [contracts/toolkit-design-6.md](contracts/toolkit-design-6.md) (verified by `devtool lint-repo`).
+- Hash-locked toolkit dependency contract: [contracts/toolkit.lock.json](contracts/toolkit.lock.json) and [contracts/toolkit-design-8.md](contracts/toolkit-design-8.md) (verified by `devtool lint-repo`).
 - CI workflows (including 8-shard E2E alignment checked by `lint-repo`): [.github/workflows/native.yml](.github/workflows/native.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
 - Standalone Zed adapter: [`lazysnail1024/zed-argo-workflows`](https://github.com/lazysnail1024/zed-argo-workflows).

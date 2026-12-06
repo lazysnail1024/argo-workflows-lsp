@@ -1,0 +1,1465 @@
+package lsp
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/applog"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/fileuri"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
+	"github.com/lazysnail1024/k8s-crd-toolkit/index"
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
+	shared "github.com/lazysnail1024/k8s-crd-toolkit/workspace"
+)
+
+func newCatalogUnstarted(tracer *worktrace.Tracer, logger *slog.Logger) (*catalog, error) {
+	docs, err := shared.NewDocuments(shared.DocumentLimits{Entries: 100002, FileBytes: 5 * 1024 * 1024, OpenBytes: catalogTextLimit})
+	if err != nil {
+		return nil, err
+	}
+	idx, err := index.New(index.Limits{Files: 100000, Symbols: 1000000, References: 2000000, Bytes: catalogTextLimit})
+	if err != nil {
+		return nil, err
+	}
+	queue, err := shared.NewWorkQueue(512, 100002)
+	if err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = applog.Discard()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &catalog{
+		tracer:       tracer,
+		logger:       logger,
+		ctx:          ctx,
+		cancel:       cancel,
+		documents:    docs,
+		index:        idx,
+		queue:        queue,
+		roots:        map[string]*catalogRoot{},
+		files:        map[source.URI]*catalogFile{},
+		events:       make(chan struct{}, 1),
+		discoverWake: make(chan struct{}, 1),
+		publications: map[string]bool{},
+		logs:         map[string]string{},
+	}, nil
+}
+
+func newCatalog(tracers ...*worktrace.Tracer) (*catalog, error) {
+	var tracer *worktrace.Tracer
+	if len(tracers) > 0 {
+		tracer = tracers[0]
+	}
+	c, err := newCatalogUnstarted(tracer, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Start(context.Background()); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *catalog) locked(fn func())            { c.mu.Lock(); defer c.mu.Unlock(); fn() }
+func (c *catalog) rootNames() []string         { return slices.Collect(maps.Keys(c.roots)) }
+func (c *catalog) rootFor(u source.URI) string { return bestRoot(c.rootNames(), string(u)) }
+func (c *catalog) valid(p []catalogProof) bool {
+	return lockVal(&c.mu, func() bool { return c.validLocked(p) })
+}
+func (c *catalog) scopeReady(r, t string) bool {
+	return lockVal(&c.mu, func() bool { return c.scopeReadyLocked(c.roots[r], t) })
+}
+func (c *catalog) complete(j shared.WorkTicket) {
+	c.locked(func() { c.queue.Complete(j); c.refreshReadiness(j.URI) })
+}
+func (c *catalog) retainFacts(f *analysis.Facts, p []catalogProof) {
+	c.locked(func() {
+		if c.validLocked(p) {
+			c.facts.Store(f)
+		}
+	})
+}
+
+func (r *catalogRoot) notifyHeader() {
+	if r.headerReady != nil {
+		close(r.headerReady)
+		r.headerReady = nil
+	}
+}
+
+func (c *catalog) scopeReadyLocked(r *catalogRoot, t string) bool {
+	return r != nil && r.problem == "" && r.scanProblem == "" && r.done && r.unknown == 0 && r.unready[t] == 0
+}
+
+func (c *catalog) stale(u source.URI, f *catalogFile, r *catalogRoot, st, ep uint64) bool {
+	return c.files[u] != f || f.stamp != st || c.roots[f.root] != r || r == nil || r.epoch != ep
+}
+
+func (c *catalog) addFile(u source.URI, f *catalogFile) {
+	f.querySlot = len(c.queryFiles)
+	c.queryFiles = append(c.queryFiles, u)
+	c.files[u] = f
+}
+
+func (st catalogReadiness) add(delta int) {
+	if r := st.root; r != nil {
+		bump := func(m *map[string]int, k string) {
+			if *m == nil {
+				*m = map[string]int{}
+			}
+			(*m)[k] += delta
+			if (*m)[k] == 0 {
+				delete(*m, k)
+			}
+		}
+		r.known += delta
+		if st.target == "" {
+			r.unknown += delta
+		} else {
+			bump(&r.members, st.target)
+		}
+		if st.pending {
+			r.pending += delta
+		}
+		if st.unready {
+			bump(&r.unready, st.target)
+		}
+	}
+}
+
+func (c *catalog) refreshReadiness(uri source.URI) {
+	if f := c.files[uri]; f != nil {
+		pend := c.queue != nil && c.queue.Pending(uri)
+		next := catalogReadiness{c.roots[f.root], f.target.ID, pend || f.blocked || f.problem != "" || f.invalidated, pend}
+		if next != f.readiness {
+			f.readiness.add(-1)
+			next.add(1)
+			f.readiness = next
+		}
+	}
+}
+
+func (c *catalog) scopeGeneration(r *catalogRoot, scope string) uint64 {
+	if r.members[scope] == 0 {
+		return 0
+	}
+	_, st := c.index.Definitions(index.Scope(scope), "")
+	return st.Generation
+}
+
+func (c *catalog) resetRootFiles(root string, clearTarget, notifyOpen bool) {
+	for uri, f := range c.files {
+		if f.root == root {
+			if clearTarget {
+				f.target = workspace.Target{}
+			}
+			c.mark(uri, shared.Background, true)
+			if notifyOpen && f.opened {
+				c.publications[string(uri)] = true
+			}
+		}
+	}
+}
+
+func (c *catalog) ensureFile(uri source.URI, root string, problem *string) (*catalogFile, bool) {
+	if f := c.files[uri]; f != nil {
+		return f, false
+	}
+	if len(c.files) >= 100000 {
+		*problem = "file index exceeds 100000 entries"
+		return nil, false
+	}
+	f := &catalogFile{root: root}
+	c.addFile(uri, f)
+	return f, true
+}
+
+func (c *catalog) syncInputs(s *session, m message) {
+	cur := map[string]bool{}
+	rootsChanged := m.Method == "workspace/didChangeWorkspaceFolders"
+	type wpChange struct {
+		URI  string
+		Type int
+	}
+	wp, hasWP := unmarshal[struct {
+		TextDocument struct{ URI string }
+		Changes      []wpChange
+	}](m.Params)
+	hasWP = hasWP && (m.Method == "workspace/didChangeWatchedFiles" || m.Method == "textDocument/didSave")
+	for _, root := range s.roots {
+		cur[root] = true
+		r := c.roots[root]
+		if r == nil {
+			rootsChanged = true
+			r = &catalogRoot{header: workspace.Workspace{Root: root}, priority: map[string]bool{}, problem: "configuration pending"}
+			c.roots[root] = r
+		}
+		cfgURI, overlay, unavail, _ := s.configOverlay(root)
+		cfgEv := m.Method == "workspace/didChangeConfiguration" || (hasWP && (wp.TextDocument.URI == cfgURI || slices.ContainsFunc(wp.Changes, func(ch wpChange) bool { return ch.URI == cfgURI })))
+		changed := r.override != s.override || !(r.overlay == overlay || (r.overlay != nil && overlay != nil && *r.overlay == *overlay)) || r.unavailable != unavail || cfgEv
+		r.override, r.overlay, r.unavailable = s.override, overlay, unavail
+		if changed {
+			r.epoch++
+			r.inputEpoch++
+			r.reported = false
+			r.checked = time.Time{}
+			r.nextPass = time.Time{}
+			r.problem = cmp.Or(unavail, "configuration pending")
+			r.scanProblem = ""
+			r.complete = false
+			if unavail != "" {
+				r.notifyHeader()
+			}
+			c.resetRootFiles(root, true, true)
+			wakeChan(c.events)
+			wakeChan(c.discoverWake)
+		}
+	}
+	for root, st := range c.roots {
+		if !cur[root] {
+			rootsChanged = true
+			st.notifyHeader()
+			delete(c.roots, root)
+		}
+	}
+	if rootsChanged {
+		for _, r := range c.roots {
+			r.epoch++
+			r.inputEpoch++
+			r.done = false
+			r.complete = false
+			r.reported = false
+			r.nextPass = time.Time{}
+		}
+		wakeChan(c.discoverWake)
+	}
+	for uri, f := range c.files {
+		if root := c.rootFor(uri); root == "" {
+			c.remove(uri)
+		} else {
+			if rootsChanged || f.root != root {
+				f.root, f.seen, f.target = root, c.roots[root].membership.Observe(), workspace.Target{}
+				c.mark(uri, shared.Related, true)
+			}
+			if _, ok := s.buffers[string(uri)]; !ok && f.opened {
+				f.opened, f.blocked, f.seen = false, false, c.roots[root].membership.Observe()
+				c.mark(uri, shared.Related, true)
+			}
+		}
+	}
+	for addr, b := range s.buffers {
+		uri, root := source.URI(addr), c.rootFor(source.URI(addr))
+		if p, _ := filePath(addr); root != "" && filepath.Base(p) != ".argo-workflows-ls.yaml" {
+			if f, _ := c.ensureFile(uri, root, &c.roots[root].problem); f != nil && !(f.opened && f.revision == b.snapshot.Revision() && f.blocked == (b.unavailable != "")) {
+				f.opened = true
+				f.revision = b.snapshot.Revision()
+				f.blocked = b.unavailable != ""
+				f.seen = c.roots[root].membership.Observe()
+				if f.blocked {
+					f.stamp++
+					f.problem = b.unavailable
+					c.queue.Remove(uri)
+					c.removeFacts(uri)
+					c.refreshReadiness(uri)
+				} else {
+					c.mark(uri, shared.Current, true)
+					if len(c.roots[root].priority) < 64 {
+						c.roots[root].priority[filepath.Dir(p)] = true
+					}
+				}
+			}
+		}
+	}
+	if hasWP && m.Method == "textDocument/didSave" {
+		c.diskEvent(source.URI(wp.TextDocument.URI), false)
+	} else if hasWP {
+		for _, ch := range wp.Changes {
+			c.diskEvent(source.URI(ch.URI), ch.Type == 3)
+		}
+	}
+}
+
+func (c *catalog) diskEvent(uri source.URI, deleted bool) {
+	root := c.rootFor(uri)
+	_, open := c.documents.Snapshot(uri)
+	if open || root == "" {
+		return
+	}
+	if deleted {
+		c.remove(uri)
+		return
+	}
+	p, err := filePath(string(uri))
+	if err != nil {
+		return
+	}
+	if ok, err := workspace.Candidate(c.roots[root].header, p, c.rootNames()); err != nil {
+		c.roots[root].problem = err.Error()
+	} else if ok {
+		if f, _ := c.ensureFile(uri, root, &c.roots[root].problem); f != nil {
+			f.seen = c.roots[root].membership.Observe()
+			c.documents.Invalidate(uri)
+			c.mark(uri, shared.Related, true)
+		}
+	}
+}
+
+func (c *catalog) mark(uri source.URI, pri shared.Priority, inv bool) {
+	defer c.refreshReadiness(uri)
+	if f := c.files[uri]; f != nil && !f.blocked {
+		r := c.roots[f.root]
+		if inv {
+			f.stamp++
+			f.observed = false
+			c.invalidate(uri, f)
+			if r != nil {
+				r.complete, r.reported = false, false
+			}
+		}
+		if r != nil && r.problem == "" {
+			jobPri := pri
+			if f.opened {
+				jobPri = shared.Current
+			}
+			if err := c.queue.Put(shared.Job{URI: uri, Priority: jobPri}); err != nil {
+				f.problem = err.Error()
+			}
+		}
+	}
+}
+
+func (c *catalog) invalidate(uri source.URI, f *catalogFile) {
+	c.facts.Delete(uri)
+	if _, err := c.index.Begin(uri, index.Scope(cmp.Or(f.target.ID, f.root+"#root")), f.revision); err != nil {
+		c.removeFacts(uri)
+		f.problem = err.Error()
+	} else {
+		f.invalidated = true
+	}
+}
+
+func (c *catalog) removeFacts(uri source.URI) {
+	c.facts.Delete(uri)
+	if ch, err := c.index.Remove(uri); err == nil {
+		c.affected(ch.Affected)
+	}
+	if c.files[uri] != nil {
+		c.files[uri].invalidated = true
+	}
+}
+
+func (c *catalog) remove(uri source.URI) {
+	c.documents.Invalidate(uri)
+	if done := c.reading[uri]; done != nil {
+		delete(c.reading, uri)
+		close(done)
+	}
+	c.queue.Remove(uri)
+	c.removeFacts(uri)
+	if f := c.files[uri]; f != nil {
+		c.symbolBytes -= f.symbolBytes
+		c.symbolCount -= len(f.symbols)
+		f.readiness.add(-1)
+		c.removeQueryFile(uri, f)
+	}
+	delete(c.files, uri)
+}
+
+func (c *catalog) affected(uris []source.URI) {
+	seen, queue := map[source.URI]bool{}, []source.URI{}
+	add := func(u source.URI) {
+		if !seen[u] {
+			seen[u] = true
+			queue = append(queue, u)
+		}
+	}
+	for _, u := range uris {
+		add(u)
+	}
+	type sk struct {
+		s index.Scope
+		k index.Key
+	}
+	for keys := map[sk]bool{}; len(queue) > 0; queue = queue[1:] {
+		u := queue[0]
+		if c.files[u] != nil && c.files[u].opened {
+			c.publications[string(u)] = true
+		}
+		if f, found, _ := c.index.GetFile(u); found && f.Fresh {
+			for _, sym := range f.Facts.Symbols {
+				if k := (sk{f.Scope, sym.Key}); !keys[k] {
+					keys[k] = true
+					deps, _ := c.index.Dependents(f.Scope, sym.Key)
+					for _, dep := range deps {
+						add(dep)
+					}
+				}
+			}
+		}
+	}
+	if len(c.publications) > 0 {
+		wakeChan(c.events)
+	}
+}
+
+func (c *catalog) worker() {
+	for c.ctx.Err() == nil {
+		if t, ok := c.queue.Pop(); ok {
+			c.process(t)
+			continue
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.queue.Wake():
+		}
+	}
+}
+
+func (c *catalog) process(job shared.WorkTicket) {
+	defer c.complete(job)
+	uri := job.URI
+	var f *catalogFile
+	var r *catalogRoot
+	var stamp, epoch uint64
+	var header workspace.Workspace
+	var override string
+	var opened bool
+	var roots []string
+	skip := lockVal(&c.mu, func() bool {
+		f = c.files[uri]
+		if f != nil {
+			r = c.roots[f.root]
+		}
+		if f == nil || f.blocked || r == nil || r.problem != "" {
+			return true
+		}
+		stamp, epoch, header, override, opened, roots = f.stamp, r.epoch, r.header, r.override, f.opened, c.rootNames()
+		return false
+	})
+	if skip {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	trace := c.tracer.Begin("index", "", nil)
+	trace.Start()
+	ctx = trace.Context(ctx)
+	defer func() { trace.Done(); trace.Finish("finished") }()
+
+	failFile := func(err error) {
+		if err != nil {
+			c.finishFile(uri, f, stamp, epoch, err)
+		}
+	}
+
+	if !opened {
+		p, err := filePath(string(uri))
+		if err != nil {
+			failFile(err)
+			return
+		}
+		cand, err := workspace.Candidate(header, p, roots)
+		if err != nil {
+			failFile(err)
+			return
+		}
+		if !cand {
+			c.locked(func() {
+				if !c.stale(uri, f, r, stamp, epoch) {
+					c.remove(uri)
+				}
+			})
+			return
+		}
+	}
+	emptySnap, err := source.New(uri, 0, "")
+	if err != nil {
+		failFile(err)
+		return
+	}
+	sel, err := workspace.OpenDocument(header, emptySnap, override)
+	if err != nil {
+		failFile(err)
+		return
+	}
+	c.locked(func() {
+		if !c.stale(uri, f, r, stamp, epoch) {
+			f.target = sel.Target
+			c.refreshReadiness(uri)
+		}
+	})
+	read, err := c.readSnapshot(ctx, uri)
+	if err != nil {
+		failFile(err)
+		return
+	}
+	stamp = read.input.stamp
+	doc, err := workspace.OpenDocument(header, read.Snapshot, override)
+	if err != nil {
+		failFile(err)
+		return
+	}
+	snap, hash := read.Snapshot, read.input.hash
+	var ticket index.Ticket
+	var change index.Change
+	reused := false
+	stopped := false
+	c.locked(func() {
+		unchanged := f.hash == hash && f.config == r.identity && f.target.ID == doc.Target.ID && f.problem == ""
+		if c.stale(uri, f, r, stamp, epoch) || (unchanged && !f.invalidated) {
+			stopped = true
+			return
+		}
+		if ticket, err = c.index.Begin(uri, index.Scope(doc.Target.ID), snap.Revision()); err == nil {
+			f.invalidated = true
+			if unchanged {
+				if change, err = c.index.Reuse(ticket); err == nil {
+					reused = true
+				} else if errors.Is(err, index.ErrNoPrevious) {
+					err = nil
+				}
+			}
+		}
+		c.refreshReadiness(uri)
+	})
+	if stopped {
+		return
+	}
+	if err != nil {
+		failFile(err)
+		return
+	}
+	var summary analysis.FileSummary
+	var facts *analysis.Facts
+	if !reused {
+		ctx = analysis.WithInvocation(ctx)
+		if summary, err = analysis.Summarize(ctx, header, doc); err == nil {
+			facts = analysis.CaptureDocumentFacts(ctx, doc)
+		}
+	}
+	c.locked(func() {
+		defer c.refreshReadiness(uri)
+		if c.stale(uri, f, r, stamp, epoch) {
+			return
+		}
+		fail := func(msg string) { f.problem, r.complete = msg, false; wakeChan(c.events) }
+		if !reused {
+			r.parses++
+		}
+		if err != nil {
+			fail(err.Error())
+			return
+		}
+		if !reused {
+			sb := 0
+			for _, sym := range summary.Symbols {
+				sb += len(sym.Name) + len(sym.Container) + len(sym.Location.URI) + 64
+			}
+			if sb > 64*1024*1024-(c.symbolBytes-f.symbolBytes) || len(summary.Symbols) > 1000000-(c.symbolCount-len(f.symbols)) {
+				fail("document symbol summaries exceed the bounded index budget")
+				return
+			}
+			if change, err = c.index.Commit(ticket, summary.Facts); err != nil {
+				fail(err.Error())
+				return
+			}
+			c.symbolBytes = c.symbolBytes + sb - f.symbolBytes
+			c.symbolCount = c.symbolCount + len(summary.Symbols) - len(f.symbols)
+			f.symbols, f.symbolBytes, f.owned = summary.Symbols, sb, summary.Owned
+			if ctx.Err() == nil {
+				c.facts.Store(facts)
+			}
+		}
+		f.hash, f.target, f.config, f.revision, f.problem, f.invalidated = hash, doc.Target, r.identity, snap.Revision(), "", false
+		c.affected(change.Affected)
+	})
+}
+
+func (c *catalog) finishFile(uri source.URI, f *catalogFile, stamp, epoch uint64, err error) {
+	c.locked(func() {
+		defer c.refreshReadiness(uri)
+		switch r := c.roots[f.root]; {
+		case c.stale(uri, f, r, stamp, epoch):
+		case os.IsNotExist(err) && !f.opened:
+			c.remove(uri)
+		case err == shared.ErrStale:
+			c.mark(uri, shared.Related, false)
+		default:
+			f.problem, r.complete = err.Error(), false
+			wakeChan(c.events)
+		}
+	})
+}
+
+func (c *catalog) readSnapshot(ctx context.Context, uri source.URI) (catalogSnapshot, error) {
+	for {
+		var p string
+		var ticket shared.ReadTicket
+		var done, pending chan struct{}
+		var read catalogSnapshot
+		var err error
+		ready := false
+		c.locked(func() {
+			if f := c.files[uri]; f != nil && f.blocked {
+				err = errors.New(cmp.Or(f.problem, "opened document is unavailable"))
+				return
+			}
+			if snap, open := c.documents.Snapshot(uri); open {
+				read, ready = c.observeSnapshot(uri, snap), true
+				return
+			}
+			if pending = c.reading[uri]; pending != nil {
+				return
+			}
+			p, err = filePath(string(uri))
+			if err != nil {
+				return
+			}
+			if c.reading == nil {
+				c.reading = map[source.URI]chan struct{}{}
+			}
+			done = make(chan struct{})
+			c.reading[uri] = done
+			ticket, err = c.documents.BeginRead(uri)
+		})
+		if ready {
+			return read, nil
+		}
+		if pending != nil {
+			select {
+			case <-ctx.Done():
+				return catalogSnapshot{}, ctx.Err()
+			case <-pending:
+				continue
+			}
+		}
+		if err != nil {
+			if done != nil {
+				c.locked(func() {
+					if c.reading[uri] == done {
+						delete(c.reading, uri)
+						close(done)
+					}
+				})
+			}
+			return catalogSnapshot{}, err
+		}
+		return c.readDiskSnapshot(ctx, uri, p, ticket, done)
+	}
+}
+
+func (c *catalog) readDiskSnapshot(ctx context.Context, uri source.URI, p string, ticket shared.ReadTicket, done chan struct{}) (catalogSnapshot, error) {
+	defer c.locked(func() {
+		if c.reading[uri] == done {
+			delete(c.reading, uri)
+			close(done)
+		}
+	})
+	defer c.documents.DiscardRead(ticket)
+	text, err := workspace.ReadText(ctx, p)
+	if err != nil {
+		return catalogSnapshot{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return catalogSnapshot{}, err
+	}
+	hash := sha256.Sum256([]byte(text))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap, err := c.documents.PublishRead(ticket, text)
+	if err != nil {
+		return catalogSnapshot{}, err
+	}
+	f := c.files[uri]
+	if f != nil && c.roots[f.root] != nil {
+		r := c.roots[f.root]
+		r.reads++
+		r.bytes += uint64(len(text))
+	}
+	read := c.observeSnapshotHash(uri, snap, hash)
+	if f != nil && f.hash == read.input.hash && f.revision != 0 {
+		restored, err := source.New(uri, f.revision, text)
+		if err != nil {
+			return catalogSnapshot{}, err
+		}
+		read.Snapshot = restored
+	}
+	return read, nil
+}
+
+func (c *catalog) observeSnapshot(uri source.URI, snap source.Snapshot) catalogSnapshot {
+	return c.observeSnapshotHash(uri, snap, sha256.Sum256([]byte(snap.Text())))
+}
+
+func (c *catalog) observeSnapshotHash(uri source.URI, snap source.Snapshot, hash [32]byte) catalogSnapshot {
+	read, f := catalogSnapshot{Snapshot: snap, input: catalogInput{hash: hash}}, c.files[uri]
+	if f == nil {
+		return read
+	}
+	prevHash := f.hash
+	if f.observed {
+		prevHash = f.observedHash
+	}
+	if read.changed = prevHash != hash && (f.observed || !f.invalidated); read.changed {
+		f.stamp++
+		c.invalidate(uri, f)
+		if r := c.roots[f.root]; r != nil {
+			r.complete, r.reported = false, false
+		}
+	}
+	f.observedHash, f.observed, read.input.stamp, read.repaired = hash, true, f.stamp, read.changed || f.hash != hash
+	c.refreshReadiness(uri)
+	return read
+}
+
+func (c *catalog) header(root string) (workspace.Workspace, bool, error) {
+	var w workspace.Workspace
+	var ok bool
+	var err error
+	c.locked(func() {
+		if r := c.roots[root]; r == nil {
+			err = errors.New("workspace index is not initialized")
+		} else if r.problem != "" {
+			w, err = r.header, errors.New(r.problem)
+		} else {
+			w, ok = r.header, r.complete
+		}
+	})
+	return w, ok, err
+}
+
+func (c *catalog) limited(root, target string) string {
+	return lockVal(&c.mu, func() string {
+		r := c.roots[root]
+		if r == nil || !r.reported || r.complete {
+			return ""
+		}
+		if r.scanProblem != "" {
+			return r.scanProblem
+		}
+		for _, f := range c.files {
+			if f.root == root && (f.target.ID == target || f.target.ID == "") && f.problem != "" {
+				return f.problem
+			}
+		}
+		return "workspace inputs are incomplete"
+	})
+}
+
+func (c *catalog) document(ctx context.Context, uri string) (workspace.Document, catalogProof, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return workspace.Document{}, catalogProof{}, err
+		}
+		var root, override string
+		var r *catalogRoot
+		var f *catalogFile
+		var header workspace.Workspace
+		var proof catalogProof
+		var wait chan struct{}
+		var lockErr error
+		c.locked(func() {
+			root = c.rootFor(source.URI(uri))
+			r = c.roots[root]
+			if r == nil {
+				lockErr = errors.New("document is outside workspace")
+				return
+			}
+			if r.problem != "" && r.problem != "configuration pending" {
+				lockErr = errors.New(r.problem)
+				return
+			}
+			if r.problem == "configuration pending" {
+				if r.headerReady == nil {
+					r.headerReady = make(chan struct{})
+				}
+				wait = r.headerReady
+				return
+			}
+			header, override, f, proof = r.header, r.override, c.files[source.URI(uri)], catalogProof{root: root, epoch: r.epoch}
+			if f != nil {
+				proof.files = map[source.URI]catalogInput{source.URI(uri): {f.stamp, f.hash}}
+			}
+		})
+		if lockErr != nil {
+			return workspace.Document{}, catalogProof{}, lockErr
+		}
+		if wait != nil {
+			select {
+			case <-ctx.Done():
+				return workspace.Document{}, catalogProof{}, ctx.Err()
+			case <-wait:
+				continue
+			}
+		}
+		read, err := c.readSnapshot(ctx, source.URI(uri))
+		if err != nil {
+			return workspace.Document{}, catalogProof{}, err
+		}
+		doc, err := workspace.OpenDocument(header, read.Snapshot, override)
+		if err != nil {
+			return workspace.Document{}, catalogProof{}, err
+		}
+		var staleErr error
+		c.locked(func() {
+			if c.roots[root] != r || r.epoch != proof.epoch || c.files[source.URI(uri)] != f || (f != nil && f.stamp != read.input.stamp) {
+				staleErr = shared.ErrStale
+				return
+			}
+			if f != nil {
+				if read.changed || (read.repaired && !c.queue.Pending(source.URI(uri))) {
+					c.mark(source.URI(uri), shared.Related, false)
+				}
+				proof.repaired = read.repaired
+				proof.files[source.URI(uri)] = catalogInput{f.stamp, read.input.hash}
+			}
+		})
+		if staleErr != nil {
+			return workspace.Document{}, catalogProof{}, staleErr
+		}
+		c.facts.Restore(ctx, workspace.Workspace{Documents: []workspace.Document{doc}})
+		return doc, proof, nil
+	}
+}
+
+func (c *catalog) closure(ctx context.Context, header workspace.Workspace, selected, focus string, reverse, all, repair bool) ([]source.URI, error) {
+	ctx = analysis.WithInvocation(ctx)
+	seen := map[source.URI]bool{}
+	var queue []source.URI
+	add := func(u source.URI) {
+		if !seen[u] {
+			seen[u] = true
+			queue = append(queue, u)
+		}
+	}
+	if focus != "" {
+		add(source.URI(focus))
+	}
+	if all || reverse {
+		c.locked(func() {
+			for u, f := range c.files {
+				if f.root == header.Root && f.owned && (all || f.opened) && (selected == "" || f.target.Scope == selected) {
+					add(u)
+				}
+			}
+		})
+	}
+	type vk struct {
+		s index.Scope
+		k index.Key
+		r bool
+	}
+	visited := map[vk]bool{}
+	for n := 0; n < len(queue); n++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		uri := queue[n]
+		f, found, _ := c.index.GetFile(uri)
+		if (!found || !f.Fresh) && string(uri) == focus {
+			doc, _, dErr := c.document(ctx, focus)
+			if dErr != nil {
+				return nil, dErr
+			}
+			sum, err := analysis.Summarize(ctx, header, doc)
+			if err != nil {
+				return nil, err
+			}
+			f = index.File{URI: uri, Scope: index.Scope(doc.Target.ID), Facts: sum.Facts, Fresh: true}
+		}
+		if f.Fresh {
+			keys := slices.Clone(f.Facts.Dependencies)
+			for _, ref := range f.Facts.References {
+				keys = append(keys, ref.Target)
+			}
+			for _, k := range keys {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if id := (vk{f.Scope, k, false}); !visited[id] {
+					visited[id] = true
+					defs, _ := c.index.Definitions(f.Scope, k)
+					if repair && string(uri) == focus && len(defs) == 0 {
+						var err error
+						defs, err = analysis.ResourceAlternatives(ctx, c.index, f.Scope, k)
+						if err != nil {
+							return nil, err
+						}
+					}
+					for _, d := range defs {
+						add(d.URI)
+					}
+				}
+			}
+			if reverse {
+				for _, sym := range f.Facts.Symbols {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					if id := (vk{f.Scope, sym.Key, true}); !visited[id] {
+						visited[id] = true
+						deps, _ := c.index.Dependents(f.Scope, sym.Key)
+						for _, dep := range deps {
+							add(dep)
+						}
+					}
+				}
+			}
+		}
+	}
+	slices.Sort(queue)
+	return queue, nil
+}
+
+func (c *catalog) validLocked(proofs []catalogProof) bool {
+	return !slices.ContainsFunc(proofs, func(proof catalogProof) bool {
+		r := c.roots[proof.root]
+		if r == nil || r.epoch != proof.epoch {
+			return true
+		}
+		for sc, gen := range proof.states {
+			if !c.scopeReadyLocked(r, string(sc)) || c.scopeGeneration(r, string(sc)) != gen {
+				return true
+			}
+		}
+		for uri, in := range proof.files {
+			if f := c.files[uri]; f == nil || (!f.invalidated && f.hash != in.hash) || f.stamp != in.stamp {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (c *catalog) candidateProof(root string, cands []index.Definition) (catalogProof, bool) {
+	proof := catalogProof{root: root, files: map[source.URI]catalogInput{}}
+	ok := lockVal(&c.mu, func() bool {
+		r := c.roots[root]
+		if r == nil {
+			return false
+		}
+		proof.epoch = r.epoch
+		return !slices.ContainsFunc(cands, func(cand index.Definition) bool {
+			f := c.files[cand.URI]
+			if f == nil || f.blocked || f.problem != "" || f.invalidated || f.revision != cand.Revision {
+				return true
+			}
+			proof.files[cand.URI] = catalogInput{f.stamp, f.hash}
+			return false
+		})
+	})
+	return proof, ok
+}
+
+func (c *catalog) workspace(ctx context.Context, root, selected, focus string, reverse, all, repair bool) (workspace.Workspace, catalogProof, error) {
+	proof := catalogProof{root: root, files: map[source.URI]catalogInput{}, states: map[index.Scope]uint64{}}
+	inc := map[string]bool{}
+	var w workspace.Workspace
+	var lockErr error
+	c.locked(func() {
+		r := c.roots[root]
+		if r == nil {
+			lockErr = errors.New("workspace index is not initialized")
+			return
+		}
+		if r.problem != "" {
+			lockErr = errors.New(r.problem)
+			return
+		}
+		w, proof.epoch = r.header, r.epoch
+		for _, t := range w.Targets {
+			if selected == "" || t.Scope == selected {
+				if c.scopeReadyLocked(r, t.ID) {
+					proof.states[index.Scope(t.ID)] = c.scopeGeneration(r, t.ID)
+				} else {
+					inc[t.ID] = true
+				}
+			}
+		}
+	})
+	if lockErr != nil {
+		return workspace.Workspace{}, catalogProof{}, lockErr
+	}
+	uris, err := c.closure(ctx, w, selected, focus, reverse, all, repair)
+	if err != nil {
+		return workspace.Workspace{}, catalogProof{}, err
+	}
+	w.Documents, w.IncompleteScopes = nil, inc
+	for _, uri := range uris {
+		doc, obs, dErr := c.document(ctx, string(uri))
+		if dErr != nil {
+			if os.IsNotExist(dErr) {
+				c.locked(func() { c.remove(uri) })
+			}
+			proof.states = nil
+			w.NotEvaluated = append(w.NotEvaluated, string(uri)+": "+dErr.Error())
+			for _, t := range w.Targets {
+				w.IncompleteScopes[t.ID] = true
+			}
+		} else if selected == "" || doc.Target.Scope == selected {
+			c.locked(func() {
+				f := c.files[uri]
+				if obs.repaired {
+					delete(proof.states, index.Scope(doc.Target.ID))
+					w.IncompleteScopes[doc.Target.ID] = true
+				}
+				if f == nil || f.problem != "" || f.invalidated {
+					w.IncompleteScopes[doc.Target.ID] = true
+				}
+				if in, ok := obs.files[uri]; ok {
+					proof.files[uri] = in
+				}
+				if strings.HasPrefix(doc.Target.Scope, "opened:") && f != nil && f.problem == "" {
+					delete(w.IncompleteScopes, doc.Target.ID)
+				}
+			})
+			w.Documents = append(w.Documents, doc)
+		}
+	}
+	return w, proof, nil
+}
+
+func (c *catalog) discover() {
+	timer, active := time.NewTicker(10*time.Millisecond), map[*catalogRoot]bool{}
+	defer timer.Stop()
+	defer func() {
+		for r := range active {
+			if r.scanner != nil {
+				_ = r.scanner.Close()
+			}
+		}
+	}()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.discoverWake:
+		case <-timer.C:
+		}
+		cur := map[*catalogRoot]bool{}
+		c.locked(func() {
+			for _, r := range c.roots {
+				cur[r] = true
+			}
+		})
+		for r := range active {
+			if !cur[r] && r.scanner != nil {
+				_ = r.scanner.Close()
+			}
+		}
+		active = cur
+		more := false
+		for r := range cur {
+			if c.discoverRoot(r) {
+				more = true
+			}
+			c.locked(func() {
+				if c.roots[r.header.Root] == r && !r.reported && time.Since(r.reportedAt) >= time.Second {
+					st := "Indexing"
+					if r.problem != "" {
+						st = "Failed"
+					} else if !r.done {
+						st = "Discovering"
+					}
+					data, _ := json.Marshal(indexProgressLog{
+						Phase:      "index",
+						State:      st,
+						Root:       r.header.Root,
+						Pass:       r.pass,
+						KnownFiles: r.known,
+						Queue:      c.queue.Len(),
+						Reads:      r.reads,
+						ReadBytes:  r.bytes,
+						Parses:     r.parses,
+						Problem:    r.problem,
+					})
+					c.logs[r.header.Root], r.reportedAt = string(data), time.Now()
+					if st == "Failed" {
+						r.lastState, r.reported = st, true
+					}
+					wakeChan(c.events)
+				}
+			})
+		}
+		if more {
+			wakeChan(c.discoverWake)
+		}
+	}
+}
+
+func (c *catalog) refreshHeader(r *catalogRoot) {
+	c.mu.Lock()
+	if r.unavailable != "" || (r.problem != "configuration pending" && time.Since(r.checked) < 30*time.Second) {
+		c.mu.Unlock()
+		return
+	}
+	r.checked = time.Now()
+	name, override, overlay, epoch := r.header.Root, r.override, r.overlay, r.epoch
+	c.mu.Unlock()
+	trace := c.tracer.Begin("header", "", nil)
+	trace.Start()
+	defer func() { trace.Done(); trace.Finish("finished") }()
+	header, err := workspace.Describe(applog.WithLogger(trace.Context(c.ctx), c.logger), name, override, overlay)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.roots[name] != r || r.epoch != epoch {
+		if c.roots[name] == r && r.problem == "configuration pending" {
+			wakeChan(c.discoverWake)
+		}
+		return
+	}
+	if err != nil {
+		if r.problem != err.Error() {
+			r.epoch++
+		}
+		r.problem, r.complete, r.reported = err.Error(), false, false
+		r.notifyHeader()
+		c.resetRootFiles(name, false, true)
+		wakeChan(c.events)
+		return
+	}
+	if id := catalogIdentity(header, override); r.identity != id || r.problem != "" {
+		r.header, r.identity, r.problem, r.done, r.complete, r.scanProblem, r.reported, r.epoch = header, id, "", false, false, "", false, r.epoch+1
+		r.notifyHeader()
+		c.resetRootFiles(name, true, false)
+	}
+}
+
+func (c *catalog) discoverRoot(r *catalogRoot) bool {
+	c.refreshHeader(r)
+	var epoch uint64
+	var name string
+	var pri map[string]bool
+	var restart, stop bool
+	c.locked(func() {
+		if r.problem != "" {
+			stop = true
+			return
+		}
+		epoch = r.epoch
+		name = r.header.Root
+		pri = r.priority
+		restart = r.scanner == nil || r.scanEpoch != r.epoch || (r.done && !r.nextPass.IsZero() && !time.Now().Before(r.nextPass))
+		r.priority = map[string]bool{}
+	})
+	if stop {
+		return false
+	}
+	if restart {
+		if r.scanner != nil {
+			_ = r.scanner.Close()
+		}
+		scanner, err := shared.NewScanner([]string{name}, shared.ScanOptions{Extensions: []string{".yaml", ".yml"}, ExcludeDirs: []string{".git", "node_modules", "vendor", ".argo-ls"}, MaxDirectories: 100000})
+		c.locked(func() {
+			r.scanner, r.scanEpoch, r.done, r.nextPass, r.reported, r.complete, r.scanProblem, r.pass, r.scanPass = scanner, epoch, false, time.Time{}, false, false, "", r.pass+1, r.membership.Start()
+			if err != nil {
+				r.scanProblem, r.done = err.Error(), true
+			}
+		})
+	}
+	if r.scanner == nil {
+		return false
+	}
+	for p := range pri {
+		_ = r.scanner.Prioritize(p)
+	}
+	c.locked(func() {
+		if c.roots[name] != r || r.epoch != epoch || r.done || c.queue.Len() > 448 {
+			c.finishPass(r)
+			stop = true
+		}
+	})
+	if stop {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 50*time.Millisecond)
+	batch, err := r.scanner.Next(ctx, 64)
+	cancel()
+	c.locked(func() {
+		if r.epoch != epoch || c.roots[name] != r {
+			stop = true
+			return
+		}
+		for _, is := range batch.Issues {
+			r.scanProblem = fmt.Sprintf("%s: %v", is.Path, is.Err)
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			r.scanProblem = err.Error()
+		}
+		if batch.Done && !batch.Complete && r.scanProblem == "" {
+			r.scanProblem = "workspace discovery is incomplete"
+		}
+	})
+	if stop {
+		return false
+	}
+	for _, p := range batch.Files {
+		var header workspace.Workspace
+		var roots []string
+		c.locked(func() {
+			if c.roots[r.header.Root] != r || r.epoch != epoch {
+				stop = true
+				return
+			}
+			header, roots = r.header, c.rootNames()
+		})
+		if stop {
+			return false
+		}
+		ok, cErr := workspace.Candidate(header, p, roots)
+		addr, uriErr := fileuri.FromPath(p)
+		c.locked(func() {
+			if r.epoch != epoch || c.roots[header.Root] != r {
+				stop = true
+				return
+			}
+			if e := cmp.Or(uriErr, cErr); e != nil {
+				r.scanProblem = e.Error()
+			} else if ok {
+				uri := source.URI(addr)
+				if f, added := c.ensureFile(uri, header.Root, &r.scanProblem); f != nil {
+					if added {
+						r.complete = false
+					}
+					obs := r.membership.Seen(f.seen)
+					f.seen = r.membership.Observe()
+					if !f.opened && !obs && !c.queue.Pending(uri) {
+						c.mark(uri, shared.Background, false)
+					}
+				}
+			}
+		})
+		if stop {
+			return false
+		}
+	}
+	more := false
+	c.locked(func() {
+		if c.roots[name] == r && r.epoch == epoch {
+			r.done = batch.Done
+			c.finishPass(r)
+			more = !batch.Done && r.problem == "" && c.queue.Len() <= 448 && c.ctx.Err() == nil
+		}
+	})
+	return more
+}
+
+func (c *catalog) finishPass(r *catalogRoot) {
+	if c.roots[r.header.Root] != r || r.scanEpoch != r.epoch || !r.done || r.reported || r.pending != 0 {
+		return
+	}
+	r.membership.Finish(r.scanPass, r.problem == "" && r.scanProblem == "")
+	failed, known, inc := r.problem != "" || r.scanProblem != "", 0, map[string]bool{}
+	globalFailure := failed
+	for uri, f := range c.files {
+		if f.root == r.header.Root {
+			if !f.opened && r.scanPass.Missing(f.seen) {
+				c.remove(uri)
+			} else {
+				if c.queue.Pending(uri) {
+					return
+				}
+				known++
+				bad := f.problem != "" || f.blocked || f.invalidated
+				failed = failed || bad || f.target.ID == ""
+				globalFailure = globalFailure || f.target.ID == ""
+				if bad {
+					inc[f.target.ID] = true
+				}
+			}
+		}
+	}
+	r.complete, r.reported = !failed, true
+	if r.nextPass.IsZero() {
+		r.nextPass = time.Now().Add(30 * time.Second)
+	}
+	st := "Ready"
+	if failed {
+		st = "Limited"
+	}
+	data, _ := json.Marshal(indexPassLog{
+		Phase:             "index",
+		State:             st,
+		Root:              r.header.Root,
+		Generation:        r.epoch,
+		Pass:              r.pass,
+		Files:             known,
+		Queue:             c.queue.Len(),
+		Reads:             r.reads,
+		ReadBytes:         r.bytes,
+		Parses:            r.parses,
+		RetainedTextBytes: c.documents.OpenBytes(),
+		SymbolBytes:       c.symbolBytes,
+	})
+	c.logs[r.header.Root], r.reportedAt = string(data), time.Now()
+	for u, f := range c.files {
+		if f.root == r.header.Root && f.opened && (st != r.lastState || (f.awaiting && !globalFailure && !inc[f.target.ID])) {
+			c.publications[string(u)] = true
+		}
+	}
+	r.lastState = st
+	wakeChan(c.events)
+}
+
+func (c *catalog) removeQueryFile(uri source.URI, f *catalogFile) {
+	if slot := f.querySlot; slot >= 0 && slot < len(c.queryFiles) && c.queryFiles[slot] == uri {
+		last := len(c.queryFiles) - 1
+		moved := c.queryFiles[last]
+		c.queryFiles[slot], c.queryFiles[last], c.queryFiles, c.queryEpoch = moved, "", c.queryFiles[:last], c.queryEpoch+1
+		if c.files[moved] != nil {
+			c.files[moved].querySlot = slot
+		}
+	}
+}
+
+func (c *catalog) lockSymbols(ctx context.Context) error {
+	if err := ctx.Err(); err != nil || c.mu.TryLock() {
+		return err
+	}
+	timer := time.NewTicker(time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			if c.mu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
+func (c *catalog) symbolPage(ctx context.Context, cur *symbolCursor, rem int) ([]symbolFile, int, error) {
+	if err := c.lockSymbols(ctx); err != nil {
+		return nil, 0, err
+	}
+	defer c.mu.Unlock()
+	if cur.epoch != c.queryEpoch {
+		return nil, 0, index.ErrQueryChanged
+	}
+	page := make([]symbolFile, 0, workspaceSymbolPageSize)
+	work := 0
+	for cur.next < cur.end && work < workspaceSymbolPageSize {
+		if err := ctx.Err(); err != nil {
+			return nil, work, err
+		}
+		if work >= rem {
+			return nil, work, index.ErrQueryBudget
+		}
+		uri := c.queryFiles[cur.next]
+		cur.next, work = cur.next+1, work+1
+		if f := c.files[uri]; f != nil && !f.invalidated && !f.blocked && f.problem == "" && c.roots[f.root] != nil {
+			page = append(page, symbolFile{uri, f.root, c.roots[f.root].epoch, catalogInput{f.stamp, f.hash}, f.symbols})
+		}
+	}
+	return page, work, nil
+}
+
+func cmpSym(a, b symbolMatch) int {
+	return cmp.Or(cmp.Compare(a.uri, b.uri), cmp.Compare(a.ordinal, b.ordinal))
+}
+
+func (c *catalog) workspaceSymbols(ctx context.Context, query string, maxWork int) ([]symbolInformation, []catalogProof, error) {
+	if err := c.lockSymbols(ctx); err != nil {
+		return nil, nil, err
+	}
+	cur := symbolCursor{end: len(c.queryFiles), epoch: c.queryEpoch}
+	c.mu.Unlock()
+	if maxWork <= 0 {
+		return nil, nil, index.ErrQueryBudget
+	}
+	matches, rem := []symbolMatch{}, maxWork
+	for cur.next < cur.end {
+		page, work, pErr := c.symbolPage(ctx, &cur, rem)
+		rem -= work
+		if pErr != nil {
+			return nil, nil, pErr
+		}
+		for _, f := range page {
+			for ord, sym := range f.symbols {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+				if rem <= 0 {
+					return nil, nil, index.ErrQueryBudget
+				}
+				rem--
+				if strings.Contains(sym.Name, query) {
+					matches = append(matches, symbolMatch{sym, f.uri, ord, f.root, f.epoch, f.input})
+					if len(matches) >= workspaceSymbolLimit*2 {
+						slices.SortFunc(matches, cmpSym)
+						matches = matches[:workspaceSymbolLimit]
+					}
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := c.lockSymbols(ctx); err != nil {
+		return nil, nil, err
+	}
+	ok := cur.epoch == c.queryEpoch
+	c.mu.Unlock()
+	if !ok {
+		return nil, nil, index.ErrQueryChanged
+	}
+	return symbolResult(ctx, matches)
+}
+
+func symbolResult(ctx context.Context, matches []symbolMatch) ([]symbolInformation, []catalogProof, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	slices.SortFunc(matches, cmpSym)
+	if len(matches) > workspaceSymbolLimit {
+		matches = matches[:workspaceSymbolLimit]
+	}
+	out := make([]symbolInformation, 0, len(matches))
+	byRoot := map[string]*catalogProof{}
+	for _, m := range matches {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		p := byRoot[m.root]
+		if p == nil {
+			p = &catalogProof{root: m.root, epoch: m.epoch, files: map[source.URI]catalogInput{}}
+			byRoot[m.root] = p
+		}
+		if p.epoch != m.epoch {
+			return nil, nil, index.ErrQueryChanged
+		}
+		p.files[m.uri] = m.input
+		out = append(out, symbolInformation{
+			Name:          m.symbol.Name,
+			Kind:          m.symbol.Kind,
+			Location:      m.symbol.Location,
+			ContainerName: m.symbol.Container,
+		})
+	}
+	outProofs := make([]catalogProof, 0, len(byRoot))
+	for _, p := range byRoot {
+		outProofs = append(outProofs, *p)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return out, outProofs, nil
+}

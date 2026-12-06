@@ -13,9 +13,17 @@ import (
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
+func wmust[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
 func wsAssert(t *testing.T, cond bool, format string, args ...any) {
 	t.Helper()
-	doIf(!cond, func() { t.Fatalf(format, args...) })
+	if !cond {
+		t.Fatalf(format, args...)
+	}
 }
 func TestDescribeDoesNotAcquireResourceDirectory(t *testing.T) {
 	root, cfg := filepath.Join(t.TempDir(), "not-created"), "schemaVersion: 1\ntargetVersion: '3.6.0'\nreferencePolicy: closed\n"
