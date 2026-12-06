@@ -316,6 +316,100 @@ func (s *session) commitBuffer(uri string, version int32, snap source.Snapshot, 
 	return s.publish(uri)
 }
 
+func helmLiteralScalar(n yamlview.Node) bool {
+	return n.Kind() == yamlview.Scalar && !strings.Contains(n.Raw(), "{{")
+}
+
+func helmDocSafe(doc yamlview.Document, allowDynamicCallerName, targetsOnly bool) (safe, isTarget bool) {
+	if !doc.Complete() {
+		return false, false
+	}
+	var apiVersion, kind string
+	for _, m := range doc.Root().Members() {
+		key := strings.Trim(m.Key.Raw(), "\"'")
+		if key == "<<" || strings.Contains(m.Key.Raw(), "\\") {
+			return false, false
+		}
+		if key == "apiVersion" {
+			if !helmLiteralScalar(m.Value) {
+				return false, false
+			}
+			apiVersion = strings.Trim(m.Value.Raw(), "\"'")
+		}
+		if key == "kind" {
+			if !helmLiteralScalar(m.Value) {
+				return false, false
+			}
+			kind = strings.Trim(m.Value.Raw(), "\"'")
+		}
+	}
+	argoAPI := strings.HasPrefix(apiVersion, "argoproj.io/")
+	targetKind := argoAPI && (kind == "WorkflowTemplate" || kind == "ClusterWorkflowTemplate")
+	callerKind := argoAPI && (kind == "Workflow" || kind == "CronWorkflow")
+	if targetsOnly {
+		if !targetKind {
+			return true, false
+		}
+	} else if !targetKind && !callerKind {
+		return true, false
+	}
+	callerOnly := allowDynamicCallerName && callerKind
+	for _, m := range doc.Root().Members() {
+		if strings.Trim(m.Key.Raw(), "\"'") != "metadata" {
+			continue
+		}
+		if m.Value.Kind() != yamlview.Mapping {
+			return false, false
+		}
+		for _, f := range m.Value.Members() {
+			n := strings.Trim(f.Key.Raw(), "\"'")
+			if strings.Contains(f.Key.Raw(), "\\") || n == "<<" || ((n == "namespace" || (n == "name" && !callerOnly)) && !helmLiteralScalar(f.Value)) {
+				return false, false
+			}
+		}
+	}
+	return true, targetKind
+}
+
+func (s *session) helmHeader(ctx context.Context, root string) (workspace.Workspace, error) {
+	if s.catalog != nil {
+		var h workspace.Workspace
+		var ep uint64
+		ready := false
+		s.catalog.locked(func() {
+			if r := s.catalog.roots[root]; r != nil && r.problem == "" {
+				h, ep, ready = r.header, r.epoch, true
+			}
+		})
+		if ready {
+			s.proofs = append(s.proofs, catalogProof{root: root, epoch: ep})
+			return h, nil
+		}
+	}
+	_, overlay, unavail, err := s.configOverlay(root)
+	if err != nil {
+		return workspace.Workspace{}, err
+	}
+	if unavail != "" {
+		return workspace.Workspace{}, errors.New(unavail)
+	}
+	return workspace.Describe(ctx, root, s.override, overlay)
+}
+
+func dedupLocations(groups ...[]analysis.Location) []analysis.Location {
+	out := []analysis.Location{}
+	seen := map[analysis.Location]bool{}
+	for _, locs := range groups {
+		for _, loc := range locs {
+			if !seen[loc] {
+				seen[loc] = true
+				out = append(out, loc)
+			}
+		}
+	}
+	return out
+}
+
 func (s *session) helmQuery(m message) (bool, error) {
 	p, ok := unmarshal[protocol.TextDocumentPositionParams](m.Params)
 	if len(m.ID) == 0 || !strings.HasPrefix(m.Method, "textDocument/") || !ok {
@@ -324,11 +418,16 @@ func (s *session) helmQuery(m message) (bool, error) {
 	uri := string(p.TextDocument.URI)
 	b, opened := s.buffers[uri]
 	name, pErr := filePath(uri)
-	if !opened || pErr != nil || !workspace.HelmTemplate(s.root(uri), name) || !helmsource.HasActions(b.snapshot.Text()) {
+	root := s.root(uri)
+	if !opened || pErr != nil || root == "" || !workspace.HelmTemplate(root, name) || !helmsource.HasActions(b.snapshot.Text()) {
 		return false, nil
 	}
-	projected, ok := helmsource.Project(s.context(), b.snapshot)
-	if m.Method != "textDocument/definition" || !ok {
+	if m.Method != "textDocument/definition" {
+		return true, s.reply(m.ID, nil)
+	}
+	ctx := analysis.WithInvocation(s.context())
+	projected, ok := helmsource.Project(ctx, b.snapshot)
+	if !ok {
 		return true, s.reply(m.ID, nil)
 	}
 	d, err := s.bufferDocument(uri)
@@ -336,93 +435,151 @@ func (s *session) helmQuery(m message) (bool, error) {
 		return true, wrapRPCErr(-32803, err)
 	}
 	pos := source.Position{Line: p.Position.Line, UTF16Column: p.Position.Character}
-	results := analysis.Definitions(s.context(), projected, d.Target.Version, pos)
-	chart, cErr := workspace.NearestChart(name)
-	if cErr != nil {
-		return true, s.reply(m.ID, results)
+	localResults := analysis.Definitions(ctx, projected, d.Target.Version, pos)
+
+	worktrace.Parse(ctx, worktrace.ParseHelmCalls, len(projected.Text()))
+	callerView, vErr := yamlview.Parse(ctx, projected)
+	if vErr != nil {
+		return true, s.reply(m.ID, dedupLocations(localResults))
 	}
-	header, err := workspace.Describe(s.context(), s.root(uri), s.override, nil)
+	for _, doc := range callerView.Documents() {
+		if safe, _ := helmDocSafe(doc, true, false); !safe {
+			return true, s.reply(m.ID, dedupLocations(localResults))
+		}
+	}
+
+	header, err := s.helmHeader(ctx, root)
 	if err != nil {
 		return true, wrapRPCErr(-32803, err)
 	}
-	w, count := header, 0
-	w.Documents = nil
-	walkErr := filepath.WalkDir(filepath.Join(chart, "templates"), func(p string, e fs.DirEntry, wErr error) error {
-		if err := errors.Join(wErr, s.context().Err()); err != nil {
-			return err
-		}
-		if e.IsDir() || e.Type()&fs.ModeSymlink != 0 || (filepath.Ext(p) != ".yaml" && filepath.Ext(p) != ".yml") {
-			return nil
-		}
-		count++
-		if count > 5000 {
-			return fs.ErrInvalid
-		}
-		other, err := fileuri.FromPath(p)
-		if err != nil {
-			return err
-		}
-		var snap source.Snapshot
-		if buf, found := s.buffers[other]; found {
-			if buf.unavailable != "" {
-				return fs.ErrInvalid
-			}
-			snap = buf.snapshot
-		} else {
-			text, err := workspace.ReadText(s.context(), p)
-			if err != nil {
-				return err
-			}
-			snap, err = source.New(source.URI(other), 1, text)
-			if err != nil {
-				return err
-			}
-		}
-		orig := snap
-		if helmsource.HasActions(snap.Text()) {
-			var safe bool
-			snap, safe = helmsource.Project(s.context(), snap)
-			if !safe {
-				return fs.ErrInvalid
-			}
-		}
-		worktrace.Parse(s.context(), worktrace.ParseHelmCalls, len(snap.Text()))
-		view, vErr := yamlview.Parse(s.context(), snap)
-		if vErr != nil {
-			return fs.ErrInvalid
-		}
-		lit := func(n yamlview.Node) bool { return n.Kind() == yamlview.Scalar && !strings.Contains(n.Raw(), "{{") }
-		unsafe := slices.ContainsFunc(view.Documents(), func(doc yamlview.Document) bool {
-			callerOnly := slices.ContainsFunc(doc.Root().Members(), func(m yamlview.Member) bool {
-				k := strings.Trim(m.Value.Raw(), "\"'")
-				return strings.Trim(m.Key.Raw(), "\"'") == "kind" && lit(m.Value) && (k == "Workflow" || k == "CronWorkflow")
-			})
-			return !doc.Complete() || slices.ContainsFunc(doc.Root().Members(), func(m yamlview.Member) bool {
-				key := strings.Trim(m.Key.Raw(), "\"'")
-				return key == "<<" || strings.Contains(m.Key.Raw(), "\\") || ((key == "apiVersion" || key == "kind") && !lit(m.Value)) ||
-					(key == "metadata" && (m.Value.Kind() != yamlview.Mapping || slices.ContainsFunc(m.Value.Members(), func(f yamlview.Member) bool {
-						n := strings.Trim(f.Key.Raw(), "\"'")
-						return strings.Contains(f.Key.Raw(), "\\") || n == "<<" || ((n == "namespace" || (n == "name" && !callerOnly)) && !lit(f.Value))
-					})))
-			})
-		})
-		if unsafe {
-			return fs.ErrInvalid
-		}
-		doc, err := workspace.OpenDocument(header, orig, s.override)
-		if err != nil {
-			return err
-		}
-		if doc.Target.ID == d.Target.ID {
-			doc.Snapshot = snap
-			w.Documents = append(w.Documents, doc)
-		}
-		return nil
-	})
-	if walkErr == nil {
-		results = append(results, analysis.ExternalDefinitions(s.context(), w, uri, pos)...)
+	callerDoc := d
+	callerDoc.Snapshot = projected
+
+	chartWS := header
+	chartWS.IncompleteScopes = map[string]bool{}
+	chartWS.Documents = []workspace.Document{callerDoc}
+	chartURIs := map[source.URI]bool{callerDoc.Snapshot.URI(): true}
+
+	chart, cErr := workspace.NearestChart(name)
+	if cErr != nil {
+		chart, cErr = workspace.NearestChart(filepath.Dir(name))
 	}
-	return true, s.reply(m.ID, results)
+	if cErr == nil {
+		tmplDir := filepath.Join(chart, "templates")
+		count := 0
+		walkErr := filepath.WalkDir(tmplDir, func(p string, e fs.DirEntry, wErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if wErr != nil {
+				if p == tmplDir {
+					return wErr
+				}
+				return nil
+			}
+			if e.IsDir() || e.Type()&fs.ModeSymlink != 0 || (filepath.Ext(p) != ".yaml" && filepath.Ext(p) != ".yml") {
+				return nil
+			}
+			count++
+			if count > 5000 {
+				return fs.ErrInvalid
+			}
+			other, err := fileuri.FromPath(p)
+			if err != nil || other == uri {
+				return nil
+			}
+			var text string
+			var orig source.Snapshot
+			hasSnap := false
+			if buf, found := s.buffers[other]; found {
+				if buf.unavailable != "" {
+					return nil
+				}
+				orig, text, hasSnap = buf.snapshot, buf.snapshot.Text(), true
+			} else {
+				var rErr error
+				text, rErr = workspace.ReadText(ctx, p)
+				if rErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					if strings.Contains(rErr.Error(), "128 MiB") {
+						return rErr
+					}
+					return nil
+				}
+			}
+			if !strings.Contains(text, "WorkflowTemplate") {
+				return nil
+			}
+			if !hasSnap {
+				var sErr error
+				orig, sErr = source.New(source.URI(other), 1, text)
+				if sErr != nil {
+					return nil
+				}
+			}
+			snap := orig
+			if helmsource.HasActions(text) {
+				var safe bool
+				snap, safe = helmsource.Project(ctx, snap)
+				if !safe {
+					return nil
+				}
+			}
+			worktrace.Parse(ctx, worktrace.ParseHelmCalls, len(snap.Text()))
+			view, vErr := yamlview.Parse(ctx, snap)
+			if vErr != nil {
+				return nil
+			}
+			hasTarget := false
+			for _, doc := range view.Documents() {
+				safe, isTarget := helmDocSafe(doc, false, true)
+				if !safe {
+					return nil
+				}
+				if isTarget {
+					hasTarget = true
+				}
+			}
+			if !hasTarget {
+				return nil
+			}
+			doc, err := workspace.OpenDocument(header, orig, s.override)
+			if err != nil {
+				return nil
+			}
+			if doc.Target.ID == d.Target.ID {
+				doc.Snapshot = snap
+				chartWS.Documents = append(chartWS.Documents, doc)
+				chartURIs[doc.Snapshot.URI()] = true
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if ctx.Err() != nil {
+				return true, s.reply(m.ID, dedupLocations(localResults))
+			}
+			chartWS.Documents = []workspace.Document{callerDoc}
+			chartURIs = map[source.URI]bool{callerDoc.Snapshot.URI(): true}
+		}
+	}
+
+	chartResults := analysis.ExternalDefinitions(ctx, chartWS, uri, pos)
+
+	var extResults []analysis.Location
+	if ctx.Err() == nil {
+		extDocs, extProofs, extErr := s.catalog.helmExternalDocuments(ctx, root, s.override, s.roots, header, callerDoc, s.buffers, chartURIs)
+		if extErr == nil && len(extDocs) > 0 {
+			s.proofs = append(s.proofs, extProofs...)
+			indexWS := header
+			indexWS.IncompleteScopes = map[string]bool{}
+			indexWS.Documents = append([]workspace.Document{callerDoc}, extDocs...)
+			extResults = analysis.ExternalDefinitions(ctx, indexWS, uri, pos)
+		}
+	}
+
+	return true, s.reply(m.ID, dedupLocations(localResults, chartResults, extResults))
 }
 
 func (s *session) accept(m message) (bool, int, error) {
