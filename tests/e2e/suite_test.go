@@ -1389,6 +1389,107 @@ func TestResourceRenameAndReferenceCandidates(t *testing.T) {
 		def := client.ReqPos("textDocument/definition", wfPath, posOf(t, structText, "template: leaf", 10))
 		assertE(t, len(locs) > 0 && locs[0]["uri"] == fileURI(wfPath) && def["error"] == nil && len(mapSlice(def["result"])) == 0, "Helm navigation mismatch")
 	})
+	t.Run("helm-cross-workspace-and-fault-tolerant-definition", func(t *testing.T) {
+		extWT := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: platform-lib\n  namespace: argo\nspec:\n  templates:\n    - name: notify\n      container: {image: alpine}\n"
+		extCWT := "apiVersion: argoproj.io/v1alpha1\nkind: ClusterWorkflowTemplate\nmetadata:\n  name: cluster-lib\nspec:\n  entrypoint: audit\n  templates:\n    - name: audit\n      container: {image: alpine}\n"
+		chartWT := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: local-lib\n  namespace: argo\nspec:\n  templates:\n    - name: render\n      container:\n        image: {{ .Values.image | default \"alpine:3.19\" | quote }}\n"
+		chartPlainWT := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: plain-lib\n  namespace: argo\nspec:\n  templates:\n    - name: step\n      container: {image: alpine}\n"
+		helmWF := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			`  name: {{ printf "%s-nightly" .Release.Name | quote }}`,
+			"  namespace: argo",
+			"spec:",
+			"  entrypoint: main",
+			"  templates:",
+			"    - name: main",
+			"      steps:",
+			"        - - name: a",
+			"            templateRef: {name: local-lib, template: render}",
+			"        - - name: b",
+			"            templateRef: {name: platform-lib, template: notify}",
+			"        - - name: c",
+			"            templateRef: {name: cluster-lib, template: audit, clusterScope: true}",
+			"        - - name: d",
+			"            templateRef: {name: plain-lib, template: step}",
+			"        - - name: e",
+			"            templateRef: {name: {{ .Values.dynTpl }}, template: run}",
+			"",
+		}, "\n")
+		helmCron := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: CronWorkflow",
+			"metadata:",
+			`  name: {{ printf "%s-cron" .Release.Name | quote }}`,
+			"  namespace: argo",
+			"spec:",
+			`  schedule: {{ .Values.schedule | default "0 2 * * *" | quote }}`,
+			"  workflowSpec:",
+			"    workflowTemplateRef: {name: cluster-lib, clusterScope: true}",
+			"    entrypoint: audit",
+			"",
+		}, "\n")
+		ws := mkWS(t, cfg360,
+			"platform/lib.yaml", extWT,
+			"platform/cluster.yaml", extCWT,
+			"charts/biz/Chart.yaml", "apiVersion: v2\nname: biz\nversion: 0.1.0\n",
+			"charts/biz/templates/_helpers.tpl", "{{- define \"biz.name\" -}}{{ .Release.Name }}{{- end -}}\n",
+			"charts/biz/templates/complex.yaml", "{{ if .Values.enabled }}\n{{- range .Values.items }}\n- {{ . }}\n{{- end }}\n{{ end }}\n",
+			"charts/biz/templates/configmap.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ printf \"%s-cm\" .Release.Name | quote }}\n  namespace: {{ .Release.Namespace }}\ndata:\n  ref: WorkflowTemplate\n",
+			"charts/biz/templates/argocd-app.yaml", "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: {{ .Values.app }}\n  namespace: {{ .Values.ns }}\nspec:\n  ignoreDifferences:\n    - kind: WorkflowTemplate\n",
+			"charts/biz/templates/local-lib.yaml", chartWT,
+			"charts/biz/templates/plain-lib.yaml", chartPlainWT,
+			"charts/biz/templates/workflow.yaml", helmWF,
+			"charts/biz/templates/cron.yaml", helmCron,
+		)
+		wfPath := filepath.Join(ws, "charts", "biz", "templates", "workflow.yaml")
+		cronPath := filepath.Join(ws, "charts", "biz", "templates", "cron.yaml")
+		localPath := filepath.Join(ws, "charts", "biz", "templates", "local-lib.yaml")
+		plainPath := filepath.Join(ws, "charts", "biz", "templates", "plain-lib.yaml")
+		extPath := filepath.Join(ws, "platform", "lib.yaml")
+		cwtPath := filepath.Join(ws, "platform", "cluster.yaml")
+
+		client := newInProcLSP(t, []string{ws}, lspClientOpts{})
+		client.OpenLang(wfPath, helmWF, 1, "helm")
+		client.OpenLang(cronPath, helmCron, 1, "helm")
+		assertE(t, len(client.WaitDiagnostics(wfPath, 1)) == 0, "Helm Workflow emitted unexpected diagnostics")
+		assertE(t, len(client.WaitDiagnostics(cronPath, 1)) == 0, "Helm CronWorkflow emitted unexpected diagnostics")
+
+		// Wait until background catalog has indexed the closed platform templates.
+		for dl := time.Now().Add(8 * time.Second); time.Now().Before(dl); time.Sleep(25 * time.Millisecond) {
+			syms := mapSlice(client.RequestSettled("workspace/symbol", M{"query": "audit"})["result"])
+			if len(syms) > 0 {
+				break
+			}
+		}
+
+		checkDef := func(docPath, docText, needle string, delta int, wantURI string, wantLine int) {
+			t.Helper()
+			locs := mapSlice(client.ReqPos("textDocument/definition", docPath, posOf(t, docText, needle, delta))["result"])
+			assertE(t, len(locs) == 1 && locs[0]["uri"] == wantURI, "definition(%q) got %+v want uri=%s", needle, locs, wantURI)
+			line, _ := diagAt(locs[0])
+			assertE(t, line == wantLine, "definition(%q) line=%d want %d", needle, line, wantLine)
+		}
+		checkDef(wfPath, helmWF, "name: local-lib", 6, fileURI(localPath), 3)
+		checkDef(wfPath, helmWF, "template: render", 10, fileURI(localPath), 7)
+		checkDef(wfPath, helmWF, "name: platform-lib", 6, fileURI(extPath), 3)
+		checkDef(wfPath, helmWF, "template: notify", 10, fileURI(extPath), 7)
+		checkDef(wfPath, helmWF, "name: cluster-lib", 6, fileURI(cwtPath), 3)
+		checkDef(wfPath, helmWF, "template: audit", 10, fileURI(cwtPath), 7)
+		checkDef(wfPath, helmWF, "name: plain-lib", 6, fileURI(plainPath), 3)
+		checkDef(cronPath, helmCron, "name: cluster-lib", 6, fileURI(cwtPath), 3)
+		checkDef(cronPath, helmCron, "entrypoint: audit", 12, fileURI(cwtPath), 7)
+
+		// Dynamic templateRef.name remains conservative (no jump).
+		dynLocs := mapSlice(client.ReqPos("textDocument/definition", wfPath, posOf(t, helmWF, "{{ .Values.dynTpl }}", 4))["result"])
+		assertE(t, len(dynLocs) == 0, "dynamic templateRef.name resolved: %+v", dynLocs)
+
+		// Unsaved edit in open external WorkflowTemplate buffer is reflected immediately.
+		editedExt := "# shifted line 0\n# shifted line 1\n" + extWT
+		client.Open(extPath, editedExt, 1)
+		checkDef(wfPath, helmWF, "template: notify", 10, fileURI(extPath), 9)
+	})
 	t.Run("reference-candidates-showDocument-and-fallback", func(t *testing.T) {
 		unboundCaller, libTeamA := wfHead+"caller}\nspec:\n  workflowTemplateRef: {name: library}\n", strings.Replace(libYAML, "namespace: argo", "namespace: team-a", 1)
 		ws := mkWS(t, cfg360Closed, "caller.yaml", unboundCaller, "library.yaml", libTeamA)

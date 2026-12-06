@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"text/template/parse"
 
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
@@ -13,6 +14,7 @@ import (
 type action struct {
 	start, end int
 	body       string
+	rawBody    string
 }
 
 func scanQuote(s, quotes string, stop func(int) bool) (int, byte) {
@@ -43,12 +45,144 @@ func actions(text string) (out []action, ok bool) {
 		if j >= len(text)-1 {
 			return out, false
 		}
-		out, at = append(out, action{i, j + 2, strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text[i+2:j]), "-"), "-"))}), j+2
+		rawInner := text[i+2 : j]
+		out, at = append(out, action{i, j + 2, strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(rawInner), "-"), "-")), rawInner}), j+2
 	}
 	return out, true
 }
 
-var argoPrefixes = [9]string{"workflow.", "inputs.", "outputs.", "tasks.", "steps.", "item", "=", "pod.", "retries"}
+var (
+	argoPrefixes       = [9]string{"workflow.", "inputs.", "outputs.", "tasks.", "steps.", "item", "=", "pod.", "retries"}
+	allowedScalarRoots = map[string]bool{
+		"Values":       true,
+		"Release":      true,
+		"Chart":        true,
+		"Capabilities": true,
+		"Template":     true,
+	}
+	allowedScalarFuncs = map[string]bool{
+		// Go text/template builtins.
+		"and": true, "eq": true, "ge": true, "gt": true, "html": true,
+		"index": true, "js": true, "le": true, "len": true, "lt": true,
+		"ne": true, "not": true, "or": true, "print": true, "printf": true,
+		"println": true, "urlquery": true,
+		// Single-line Helm builtins (structural emitters like toYaml/toJson/indent/nindent/tpl are excluded).
+		"include": true, "required": true,
+		// Single-line Sprig scalar functions.
+		"abbrev": true, "abbrevboth": true, "adler32sum": true,
+		"b32dec": true, "b32enc": true, "b64dec": true, "b64enc": true,
+		"camelcase": true, "cat": true, "contains": true,
+		"hasPrefix": true, "hasSuffix": true, "initials": true,
+		"join": true, "kebabcase": true, "lower": true, "nospace": true,
+		"plural": true, "quote": true, "regexFind": true, "regexMatch": true,
+		"regexQuoteMeta": true, "regexReplaceAll": true, "regexReplaceAllLiteral": true,
+		"repeat": true, "replace": true, "sha1sum": true, "sha256sum": true,
+		"snakecase": true, "squote": true, "substr": true, "swapcase": true,
+		"title": true, "toString": true, "trim": true, "trimAll": true,
+		"trimPrefix": true, "trimSuffix": true, "trunc": true, "untitle": true,
+		"upper": true,
+		"all": true, "any": true, "coalesce": true, "compact": true,
+		"default": true, "empty": true, "kindIs": true, "kindOf": true,
+		"ternary": true, "typeIs": true, "typeIsLike": true, "typeOf": true,
+		"add": true, "add1": true, "atoi": true, "ceil": true, "div": true,
+		"float64": true, "floor": true, "int": true, "int64": true,
+		"max": true, "min": true, "mod": true, "mul": true, "round": true,
+		"sub": true,
+		"dict": true, "dig": true, "first": true, "get": true, "has": true,
+		"hasKey": true, "last": true, "list": true, "splitList": true,
+		"base": true, "clean": true, "dir": true, "ext": true,
+		"semverCompare": true,
+	}
+)
+
+func safeScalarAction(rawBody string) bool {
+	tree := parse.New("helm")
+	tree.Mode = parse.SkipFuncCheck
+	parsed, err := tree.Parse("{{"+rawBody+"}}", "{{", "}}", map[string]*parse.Tree{})
+	if err != nil || parsed == nil || parsed.Root == nil || len(parsed.Root.Nodes) != 1 {
+		return false
+	}
+	act, ok := parsed.Root.Nodes[0].(*parse.ActionNode)
+	if !ok {
+		return false
+	}
+	return safePipe(act.Pipe, 0)
+}
+
+func safePipe(pipe *parse.PipeNode, depth int) bool {
+	if pipe == nil || depth > 16 || len(pipe.Decl) != 0 || len(pipe.Cmds) == 0 {
+		return false
+	}
+	for _, cmd := range pipe.Cmds {
+		if !safeCommand(cmd, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func safeCommand(cmd *parse.CommandNode, depth int) bool {
+	if cmd == nil || len(cmd.Args) == 0 {
+		return false
+	}
+	switch head := cmd.Args[0].(type) {
+	case *parse.IdentifierNode:
+		if !allowedScalarFuncs[head.Ident] {
+			return false
+		}
+		for _, arg := range cmd.Args[1:] {
+			if !safeArg(arg, depth+1) {
+				return false
+			}
+		}
+		return true
+	case *parse.FieldNode:
+		return len(cmd.Args) == 1 && len(head.Ident) >= 2 && allowedScalarRoots[head.Ident[0]]
+	case *parse.VariableNode:
+		return len(cmd.Args) == 1 && len(head.Ident) >= 3 && head.Ident[0] == "$" && allowedScalarRoots[head.Ident[1]]
+	case *parse.ChainNode:
+		return len(cmd.Args) == 1 && safeChain(head, depth+1)
+	case *parse.PipeNode:
+		return len(cmd.Args) == 1 && safePipe(head, depth+1)
+	case *parse.StringNode:
+		return len(cmd.Args) == 1 && !strings.ContainsAny(head.Text, "\r\n")
+	case *parse.NumberNode, *parse.BoolNode:
+		return len(cmd.Args) == 1
+	default:
+		return false
+	}
+}
+
+func safeChain(ch *parse.ChainNode, depth int) bool {
+	if ch == nil || depth > 16 || len(ch.Field) == 0 {
+		return false
+	}
+	return safeArg(ch.Node, depth+1)
+}
+
+func safeArg(arg parse.Node, depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	switch n := arg.(type) {
+	case *parse.StringNode:
+		return !strings.ContainsAny(n.Text, "\r\n")
+	case *parse.NumberNode, *parse.BoolNode, *parse.NilNode, *parse.DotNode:
+		return true
+	case *parse.FieldNode:
+		return len(n.Ident) >= 1 && allowedScalarRoots[n.Ident[0]]
+	case *parse.VariableNode:
+		return len(n.Ident) >= 1 && n.Ident[0] == "$" && (len(n.Ident) == 1 || allowedScalarRoots[n.Ident[1]])
+	case *parse.IdentifierNode:
+		return allowedScalarFuncs[n.Ident]
+	case *parse.PipeNode:
+		return safePipe(n, depth+1)
+	case *parse.ChainNode:
+		return safeChain(n, depth+1)
+	default:
+		return false
+	}
+}
 
 func argo(body string) bool {
 	for _, p := range argoPrefixes {
@@ -71,30 +205,36 @@ func Project(ctx context.Context, s source.Snapshot) (source.Snapshot, bool) {
 	raw := []byte(text)
 	for _, a := range aa {
 		if !argo(a.body) {
-			seg, line := text[a.start:a.end], text[strings.LastIndex(text[:a.start], "\n")+1:a.start]
+			lineStart := strings.LastIndex(text[:a.start], "\n") + 1
+			lineEnd := strings.IndexByte(text[a.end:], '\n')
+			if lineEnd < 0 {
+				lineEnd = len(text)
+			} else {
+				lineEnd += a.end
+			}
+			seg, line := text[a.start:a.end], string(raw[lineStart:a.start])
 			if strings.ContainsAny(seg, "\r\n") || slices.ContainsFunc([]byte(seg), func(b byte) bool { return b > 127 }) || !strings.Contains(line, ":") && !strings.Contains(line, "- ") {
 				return s, false
 			}
 			_, quoted := scanQuote(line, "'\"", nil)
 			copy(raw[a.start:a.end], strings.Repeat(" ", a.end-a.start))
-			if len(a.body) >= 2 && a.body[0] == '`' && a.body[len(a.body)-1] == '`' {
+			if len(a.body) >= 2 && a.body[0] == '`' && a.body[len(a.body)-1] == '`' && !strings.ContainsRune(a.body[1:len(a.body)-1], '`') {
 				lit := a.body[1 : len(a.body)-1]
-				if strings.ContainsAny(lit, "\r\n`") || quoted == 0 {
+				if strings.ContainsAny(lit, "\r\n") || quoted == 0 {
 					return s, false
 				}
 				copy(raw[a.start+strings.Index(seg, "`")+1:], lit)
 			} else {
-				parts := strings.Split(a.body, "|")
 				rep := "'{{x}}'"
 				if quoted != 0 {
 					rep = "{{x}}"
+				} else if after := strings.TrimLeft(strings.TrimRight(text[a.end:lineEnd], "\r"), " \t"); after != "" && after[0] != '#' && after[0] != ',' && after[0] != ']' && after[0] != '}' {
+					rep = "x{{x}}"
 				}
-				if !strings.HasPrefix(a.body, ".Values.") && !strings.HasPrefix(a.body, ".Release.") && !strings.HasPrefix(a.body, ".Chart.") || len(parts) > 2 || len(parts) == 2 && strings.TrimSpace(parts[1]) != "quote" || len(rep) > a.end-a.start || strings.ContainsFunc(strings.TrimSpace(parts[0]), func(r rune) bool {
-					return !(r == '.' || r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
-				}) {
+				if len(rep) > a.end-a.start || !safeScalarAction(a.rawBody) {
 					return s, false
 				}
-				copy(raw[a.start:], rep)
+				copy(raw[a.start:a.end], rep)
 			}
 		}
 	}

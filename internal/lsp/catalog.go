@@ -18,6 +18,7 @@ import (
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/applog"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/fileuri"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/helmsource"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"github.com/lazysnail1024/k8s-crd-toolkit/index"
@@ -924,6 +925,130 @@ func (c *catalog) closure(ctx context.Context, header workspace.Workspace, selec
 	}
 	slices.Sort(queue)
 	return queue, nil
+}
+
+func (c *catalog) helmExternalDocuments(ctx context.Context, root, override string, roots []string, header workspace.Workspace, caller workspace.Document, buffers map[string]buffer, exclude map[source.URI]bool) ([]workspace.Document, []catalogProof, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	ctx = analysis.WithInvocation(ctx)
+	sum, err := analysis.Summarize(ctx, header, caller)
+	if err != nil {
+		return nil, nil, err
+	}
+	seenKeys := make(map[index.Key]bool, len(sum.Facts.References)+len(sum.Facts.Dependencies))
+	keys := make([]index.Key, 0, len(sum.Facts.References)+len(sum.Facts.Dependencies))
+	addKey := func(k index.Key) {
+		if k != "" && !seenKeys[k] {
+			seenKeys[k] = true
+			keys = append(keys, k)
+		}
+	}
+	for _, ref := range sum.Facts.References {
+		addKey(ref.Target)
+	}
+	for _, dep := range sum.Facts.Dependencies {
+		addKey(dep)
+	}
+	if len(keys) == 0 {
+		return nil, nil, nil
+	}
+	scope := index.Scope(caller.Target.ID)
+	matched := map[source.URI]bool{}
+	var indexedURIs []source.URI
+	addURI := func(u source.URI) {
+		if u != caller.Snapshot.URI() && !exclude[u] && !matched[u] {
+			matched[u] = true
+			indexedURIs = append(indexedURIs, u)
+		}
+	}
+	rootReady := false
+	if c != nil && c.index != nil {
+		c.locked(func() {
+			r := c.roots[root]
+			rootReady = r != nil && r.problem == ""
+		})
+	}
+	if rootReady {
+		for _, k := range keys {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			defs, _ := c.index.Definitions(scope, k)
+			for _, def := range defs {
+				addURI(def.URI)
+			}
+		}
+	}
+	slices.Sort(indexedURIs)
+	var docs []workspace.Document
+	var proofs []catalogProof
+	for _, u := range indexedURIs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		doc, proof, dErr := c.document(ctx, string(u))
+		if dErr != nil {
+			if os.IsNotExist(dErr) {
+				c.locked(func() { c.remove(u) })
+			}
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			continue
+		}
+		if doc.Target.ID == caller.Target.ID {
+			docs = append(docs, doc)
+			proofs = append(proofs, proof)
+		}
+	}
+	var pendingOpen []string
+	for addr, b := range buffers {
+		u := source.URI(addr)
+		if u == caller.Snapshot.URI() || exclude[u] || matched[u] || b.unavailable != "" {
+			continue
+		}
+		if !strings.Contains(b.snapshot.Text(), "WorkflowTemplate") {
+			continue
+		}
+		p, pErr := filePath(addr)
+		if pErr != nil || bestRoot(roots, addr) != root || filepath.Base(p) == ".argo-workflows-ls.yaml" {
+			continue
+		}
+		if workspace.HelmTemplate(root, p) && helmsource.HasActions(b.snapshot.Text()) {
+			continue
+		}
+		if rootReady {
+			if f, found, _ := c.index.GetFile(u); found && f.Fresh {
+				continue
+			}
+		}
+		pendingOpen = append(pendingOpen, addr)
+	}
+	slices.Sort(pendingOpen)
+	for _, addr := range pendingOpen {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if rootReady {
+			doc, proof, dErr := c.document(ctx, addr)
+			if dErr == nil {
+				if doc.Target.ID == caller.Target.ID {
+					docs = append(docs, doc)
+					proofs = append(proofs, proof)
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+		}
+		doc, dErr := workspace.OpenDocument(header, buffers[addr].snapshot, override)
+		if dErr == nil && doc.Target.ID == caller.Target.ID {
+			docs = append(docs, doc)
+		}
+	}
+	return docs, proofs, nil
 }
 
 func (c *catalog) validLocked(proofs []catalogProof) bool {
