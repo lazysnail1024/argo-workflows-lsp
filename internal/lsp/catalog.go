@@ -950,6 +950,13 @@ func (c *catalog) helmExternalDocuments(ctx context.Context, root, override stri
 	for _, dep := range sum.Facts.Dependencies {
 		addKey(dep)
 	}
+	return c.documentsForKeys(ctx, root, override, roots, header, caller, keys, buffers, exclude)
+}
+
+func (c *catalog) documentsForKeys(ctx context.Context, root, override string, roots []string, header workspace.Workspace, caller workspace.Document, keys []index.Key, buffers map[string]buffer, exclude map[source.URI]bool) ([]workspace.Document, []catalogProof, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if len(keys) == 0 {
 		return nil, nil, nil
 	}

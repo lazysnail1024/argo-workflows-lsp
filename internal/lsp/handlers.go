@@ -582,6 +582,54 @@ func (s *session) helmQuery(m message) (bool, error) {
 	return true, s.reply(m.ID, dedupLocations(localResults, chartResults, extResults))
 }
 
+func (s *session) recoverDefinitions(ctx context.Context, d workspace.Document, pos source.Position, wsFailed, wantLocal bool) ([]analysis.Location, error) {
+	ctx = analysis.WithInvocation(ctx)
+	if !analysis.HasIncompleteDocument(ctx, d.Snapshot) {
+		return []analysis.Location{}, nil
+	}
+	uri := string(d.Snapshot.URI())
+	root := s.root(uri)
+	defaultNS := ""
+	var header workspace.Workspace
+	hasHeader := false
+	if root != "" {
+		if h, hErr := s.helmHeader(ctx, root); hErr == nil {
+			header = h
+			defaultNS = h.Config.DefaultNamespace
+			hasHeader = true
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	local, query, err := analysis.RecoverDefinition(ctx, d.Snapshot, defaultNS, d.Target.ID, d.Target.Version, pos, wantLocal, wsFailed)
+	if err != nil {
+		return nil, err
+	}
+	if len(local) > 0 {
+		return local, nil
+	}
+	if query == nil || !hasHeader {
+		return []analysis.Location{}, nil
+	}
+	var extDocs []workspace.Document
+	if s.catalog != nil {
+		var extProofs []catalogProof
+		var extErr error
+		extDocs, extProofs, extErr = s.catalog.documentsForKeys(ctx, root, s.override, s.roots, header, d, []index.Key{query.Key}, s.buffers, nil)
+		if extErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return []analysis.Location{}, nil
+		}
+		s.proofs = append(s.proofs, extProofs...)
+	}
+	targetWS := header
+	targetWS.IncompleteScopes = map[string]bool{}
+	targetWS.Documents = append([]workspace.Document{d}, extDocs...)
+	return analysis.ResolveRecoveredExternalDefinitions(ctx, query, targetWS), ctx.Err()
+}
+
 func (s *session) accept(m message) (bool, int, error) {
 	if slices.Contains([]string{
 		"initialize", "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
@@ -724,15 +772,18 @@ func (s *session) dispatch(m message) (bool, int, error) {
 		}
 		res, needsCallers := analysis.DefinitionsWithCallers(ctx, d.Snapshot, d.Target.Version, pos)
 		s.callerDefinitions = needsCallers
+		wsFailed := false
 		if w, e := s.workspace(s.root(uri), d.Target.Scope); e == nil {
 			res = append(res, analysis.ExternalDefinitions(ctx, scopeWorkspace(w, d.Target.ID), uri, pos)...)
+		} else {
+			wsFailed = true
 		}
-		if len(res) == 0 {
-			rec, err := analysis.RecoverLocalTemplateDefinitions(ctx, d.Snapshot, d.Target.Version, pos)
+		if len(res) == 0 || wsFailed {
+			rec, err := s.recoverDefinitions(ctx, d, pos, wsFailed, len(res) == 0)
 			if err != nil {
 				return false, 0, wrapRPCErr(-32803, err)
 			}
-			res = rec
+			res = dedupLocations(res, rec)
 		}
 		return false, 0, s.reply(m.ID, res)
 	case "textDocument/documentSymbol":
