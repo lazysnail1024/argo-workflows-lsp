@@ -1000,81 +1000,6 @@ func recoveryDocument(view yamlview.View, offset int) (yamlview.Document, bool) 
 	}
 	return yamlview.Document{}, false
 }
-func RecoverLocalTemplateDefinitions(ctx context.Context, snapshot source.Snapshot, version string, pos source.Position) (result []Location, err error) {
-	result = []Location{}
-	offset, oErr := snapshot.Offset(pos)
-	view, vErr := parseView(ctx, snapshot)
-	if oErr != nil || vErr != nil {
-		return result, pick(oErr != nil, nil, ctx.Err())
-	}
-	original, found := recoveryDocument(view, offset)
-	text, padding, bounded := snapshot.Text(), "", true
-	if last := text[strings.LastIndexByte(text, '\n')+1:]; strings.Trim(last, " ") == "" {
-		content := strings.TrimRight(text, " \r\n")
-		line := content[strings.LastIndexByte(content, '\n')+1:]
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		bounded, padding = indent <= 256, strings.Repeat(" ", max(0, min(indent, 256)-len(last)))
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if !found || original.Complete() || !bounded || len(text) > 5*1024*1024-len(padding)-2 {
-		return result, nil
-	}
-	for _, suffix := range []string{"]", "}", "]]", "]}", "}]", "}}"} {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		cand, err := source.New(snapshot.URI(), snapshot.Revision(), text+padding+suffix)
-		if err != nil {
-			return result, err
-		}
-		if loc, ok := recoveredTemplateLocation(resetInv(ctx), snapshot, original, cand, version, offset, len(suffix)); ok {
-			if len(result) > 0 && result[0] != loc {
-				return result[:0], nil
-			}
-			addIf(&result, len(result) == 0, loc)
-		}
-	}
-	return result, ctx.Err()
-}
-func recoveredTemplateLocation(ctx context.Context, original source.Snapshot, prior yamlview.Document, candidate source.Snapshot, version string, offset, closers int) (loc Location, ok bool) {
-	worktrace.Parse(ctx, worktrace.ParseRecoveryCalls, len(candidate.Text()))
-	view, err := yamlview.Parse(ctx, candidate)
-	if err != nil {
-		return Location{}, false
-	}
-	doc, found := recoveryDocument(view, offset)
-	visits := 0
-	if !found || !doc.Complete() || doc.Span().Start != prior.Span().Start {
-		return Location{}, false
-	}
-	flows, safe := recoverySyntax(ctx, doc.Root(), len(original.Text()), 0, &visits)
-	if !safe || flows != closers {
-		return Location{}, false
-	}
-	proj, err := project(ctx, candidate, doc, version)
-	if err != nil || !recoveryScope(original, doc.Root(), proj, offset) {
-		return Location{}, false
-	}
-	bindings, err := collectLocalBindings(ctx, candidate, version, offset, true)
-	if err != nil {
-		return Location{}, false
-	}
-	keys := selectedDomain(bindings, offset)
-	if len(keys) != 1 || keys[0].owner != -1 || keys[0].kind != "template" || !workflowFieldName.MatchString(keys[0].name) {
-		return Location{}, false
-	}
-	key, decls, selected := keys[0], bindings.declarations[keys[0]], false
-	for sp, ks := range bindings.queryPositions {
-		selected = selected || spanIn(sp, offset) && sp.End <= len(original.Text()) && ks[key] && !bindings.queryAmbiguous[sp][key]
-	}
-	if bindings.declarationCount[key] != 1 || len(decls) != 1 || !selected || decls[0].span.Start < prior.Span().Start || decls[0].span.End > len(original.Text()) {
-		return Location{}, false
-	}
-	r, ok := spanRange(original, decls[0].span)
-	return Location{string(original.URI()), r}, ok
-}
 func recoverySyntax(ctx context.Context, node yamlview.Node, originalEnd, depth int, visits *int) (int, bool) {
 	*visits++
 	if ctx.Err() != nil || *visits > 100000 || depth > 256 || node.Damaged() || node.Kind() == yamlview.Error || node.Kind() == yamlview.Alias || node.Span().End > originalEnd && node.Kind() == yamlview.Scalar {
@@ -1095,32 +1020,4 @@ func recoverySyntax(ctx context.Context, node yamlview.Node, originalEnd, depth 
 		flows += c
 	}
 	return flows, true
-}
-func recoveryScope(original source.Snapshot, root yamlview.Node, value any, offset int) bool {
-	_, k, ok := ownedMeta(value)
-	isBlock := func(n yamlview.Node) bool { return n.Kind() == yamlview.Mapping && !strings.HasPrefix(n.Raw(), "{") }
-	isOrig := func(n yamlview.Node) bool {
-		raw, err := original.Slice(n.Span())
-		return n.Kind() != yamlview.Empty && !n.Damaged() && n.Span().End <= len(original.Text()) && err == nil && raw == n.Raw()
-	}
-	origMember := func(parent yamlview.Node, name string) (yamlview.Node, bool) {
-		if i := slices.IndexFunc(parent.Members(), func(m yamlview.Member) bool { return stringValue(m.Key) == name }); i >= 0 {
-			return parent.Members()[i].Value, isOrig(parent.Members()[i].Key)
-		}
-		return yamlview.Node{}, false
-	}
-	if !ok || schemaOnly(k) || !isBlock(root) || slices.ContainsFunc([]string{"apiVersion", "kind"}, func(f string) bool {
-		n, ok := origMember(root, f)
-		return !ok || n.Kind() != yamlview.Scalar || !isOrig(n)
-	}) {
-		return false
-	}
-	spec, ok := origMember(root, "spec")
-	doIf(k == "CronWorkflow" && ok && isBlock(spec), func() { spec, ok = origMember(spec, "workflowSpec") })
-	_, inherited := origMember(spec, "workflowTemplateRef")
-	templates, hasT := origMember(spec, "templates")
-	return ok && isBlock(spec) && !inherited && hasT && templates.Kind() == yamlview.Sequence && isOrig(templates) &&
-		slices.ContainsFunc(spec.Members(), func(m yamlview.Member) bool {
-			return spanIn(m.Value.Span(), offset) && isOrig(m.Key) && isOrig(m.Value)
-		})
 }

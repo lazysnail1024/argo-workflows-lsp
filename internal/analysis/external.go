@@ -700,7 +700,14 @@ func ReferenceCandidateLocation(ctx context.Context, document workspace.Document
 	return ReferenceCandidate{}, false, Refuse("STALE_INPUT", "resource candidate declaration changed")
 }
 func DocumentSymbols(ctx context.Context, s source.Snapshot, version string) []M {
+	ctx = WithInvocation(ctx)
 	syms, _ := boundedDomainSymbols(ctx, s, version, 0)
+	if view, err := parseView(ctx, s); err == nil && slices.ContainsFunc(view.Documents(), func(d yamlview.Document) bool { return !d.Complete() }) {
+		if extra := damagedDocumentSymbols(ctx, s, view, version); len(extra) > 0 {
+			syms = append(syms, extra...)
+			slices.SortFunc(syms, func(a, b DomainSymbol) int { return cmpPos(a.Location.Range.Start, b.Location.Range.Start) })
+		}
+	}
 	res := make([]M, 0, len(syms))
 	for _, sym := range syms {
 		res = append(res, M{"name": sym.Name, "kind": sym.Kind, "detail": sym.Container, "range": sym.Location.Range, "selectionRange": sym.Location.Range})
