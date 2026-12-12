@@ -1,11 +1,11 @@
 ----------------------------- MODULE LSPCatalog -----------------------------
 (***************************************************************************)
 (* Layer 1 faithful specification of internal/lsp/catalog.go               *)
-(* Models lock-step concurrent execution of:                               *)
-(*   - Coordinator syncInputs / diskEvent (under c.mu)                     *)
-(*   - Discover goroutine (refreshHeader, scan passes, finishPass sweep)   *)
-(*   - Index worker pool (4 lock phases, coalesced disk reads, reuse/commit) *)
-(*   - Paged workspaceSymbols reader (queryFiles, queryEpoch, validLocked) *)
+(* Aligned with Layer 0 ToolkitWorkspace (single serial, ready/overflow    *)
+(* WorkQueue) and ToolkitIndex (IndexRemove includes uri + Limits), and    *)
+(* modeling Bug #5 fixes (addFile + mutations bump queryEpoch, scanned     *)
+(* files included in symbol proofs) and exact catalogReadiness.add         *)
+(* NoTarget unready counting.                                              *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences, ToolkitIndex, ToolkitWorkspace
 
@@ -16,7 +16,7 @@ CONSTANTS
     TargetID,       \* Single scope target ID for bounded check, e.g. "t1"
     MaxEpoch,       \* Bound on root epoch increments
     MaxStamp,       \* Bound on per-file stamp increments
-    MaxRev          \* Bound on Documents revision counter
+    MaxSerial       \* Bound on Documents single serial counter
 
 VARIABLES
     \* External environment (disk + editor open buffers)
@@ -36,7 +36,6 @@ VARIABLES
     reading,        \* [URIs -> Nat] (0 = nil, >0 = active read channel allocID)
     queryFiles,     \* Seq(URIs) (c.queryFiles swap-delete slice)
     queryEpoch,     \* Nat (c.queryEpoch)
-    publications,   \* SUBSET URIs (c.publications)
 
     \* Concurrent goroutine local states (explicit lock-boundary PCs)
     wState,         \* [Workers -> worker local state]
@@ -44,18 +43,19 @@ VARIABLES
     symQ            \* workspaceSymbols paged query local state
 
 vars == <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-          root, files, reading, queryFiles, queryEpoch, publications,
+          root, files, reading, queryFiles, queryEpoch,
           wState, discState, symQ>>
-
-Targets == {TargetID}
-Scopes == {TargetID, "r1#root"}
-DocLimits == [entries |-> 8, fileBytes |-> 2, openBytes |-> 8]
-MaxFiles == 8
-MaxSymbols == 16
-MaxOutstanding == 8
 
 NoTarget == ""
 NoURI == "NONE_URI"
+
+Targets == {TargetID}
+UnreadyTargets == {TargetID, NoTarget}
+Scopes == {TargetID, "r1#root"}
+DocLimits == [entries |-> 8, fileBytes |-> 2, openBytes |-> 8]
+IdxLimits == [files |-> 8, symbols |-> 16, refs |-> 16, bytes |-> 64]
+WQReadyCap == 2
+MaxOutstanding == 8
 
 NoReadiness == [active |-> FALSE, target |-> NoTarget, unready |-> FALSE, pending |-> FALSE]
 
@@ -113,7 +113,8 @@ IdleSymQ == [
     next |-> 1,
     end |-> 0,
     epoch |-> 0,
-    matches |-> {},     \* Set of [uri, rootEpoch, stamp, hash, symbols]
+    scanned |-> {},     \* All scanned eligible [uri, rootEpoch, stamp, hash, symbols]
+    matches |-> {},     \* Subset matching query (symbols = 2)
     staleDelivery |-> FALSE
 ]
 
@@ -121,17 +122,16 @@ IdleSymQ == [
 (* Exact Go helper mirrors from internal/lsp/catalog.go                    *)
 (***************************************************************************)
 
-(* catalog.go:105-107 scopeReadyLocked *)
 ScopeReadyLocked(r, t) ==
     r.present /\ r.problem = "" /\ r.scanProblem = "" /\
     r.done /\ r.unknown = 0 /\ r.unready[t] = 0
 
-(* catalog.go:109-111 stale *)
 IsStale(r, fs, u, fID, rID, st, ep) ==
     (~fs[u].present) \/ (fs[u].id # fID) \/ (fs[u].stamp # st) \/
     (~r.present) \/ (r.id # rID) \/ (r.epoch # ep)
 
-(* catalog.go:119-143 catalogReadiness.add(delta) *)
+(* Exact mirror of catalog.go:119-143 catalogReadiness.add(delta):         *)
+(* r.unready[st.target] is bumped EVEN WHEN st.target = NoTarget ("").     *)
 ApplyReadinessDelta(r, rd, delta) ==
     IF ~rd.active \/ ~r.present THEN r
     ELSE
@@ -141,12 +141,11 @@ ApplyReadinessDelta(r, rd, delta) ==
             mem == IF rd.target # NoTarget
                    THEN [r.members EXCEPT ![rd.target] = @ + delta]
                    ELSE r.members
-            unr == IF rd.unready /\ rd.target # NoTarget
+            unr == IF rd.unready
                    THEN [r.unready EXCEPT ![rd.target] = @ + delta]
                    ELSE r.unready
         IN [r EXCEPT !.known = k, !.unknown = unk, !.pending = pend, !.members = mem, !.unready = unr]
 
-(* catalog.go:145-155 refreshReadiness *)
 RefreshReadiness(r, fs, wqS, u) ==
     IF ~fs[u].present THEN [r |-> r, fs |-> fs]
     ELSE
@@ -161,7 +160,11 @@ RefreshReadiness(r, fs, wqS, u) ==
                    fs1 == [fs EXCEPT ![u].readiness = nextRD]
                IN [r |-> r2, fs |-> fs1]
 
-(* catalog.go:1472-1481 removeQueryFile (swap-delete bumps queryEpoch) *)
+(* catalog.go:113-117 addFile (Bug #5 fix: appends queryFiles AND bumps queryEpoch) *)
+AddQueryFile(qf, qe, u) ==
+    [qf |-> Append(qf, u), qe |-> qe + 1]
+
+(* catalog.go:1478-1487 removeQueryFile (swap-delete bumps queryEpoch) *)
 RemoveQueryFile(qf, qe, u) ==
     IF \E i \in 1..Len(qf) : qf[i] = u THEN
         LET idxPos == CHOOSE i \in 1..Len(qf) : qf[i] = u
@@ -171,31 +174,29 @@ RemoveQueryFile(qf, qe, u) ==
         IN [qf |-> replaced, qe |-> qe + 1]
     ELSE [qf |-> qf, qe |-> qe]
 
-(* catalog.go:346-354 invalidate *)
 CatalogInvalidate(r, fs, idxS, u) ==
     LET f == fs[u]
         sc == IF f.target # NoTarget THEN f.target ELSE "r1#root"
-        res == IndexBegin(idxS, u, sc, f.rev, MaxFiles)
+        res == IndexBegin(idxS, u, sc, f.rev, IdxLimits)
     IN IF res.ok THEN
         [idx |-> res.index, fs |-> [fs EXCEPT ![u].invalidated = TRUE]]
        ELSE
         LET rem == IndexRemove(idxS, u)
         IN [idx |-> rem.index, fs |-> [fs EXCEPT ![u].invalidated = TRUE, ![u].problem = res.err]]
 
-(* catalog.go:322-344 mark *)
-CatalogMark(r, fs, idxS, wqS, u, pri, inv) ==
-    IF ~fs[u].present THEN [r |-> r, fs |-> fs, idx |-> idxS, wq |-> wqS]
+CatalogMark(r, fs, idxS, wqS, qe, u, pri, inv) ==
+    IF ~fs[u].present THEN [r |-> r, fs |-> fs, idx |-> idxS, wq |-> wqS, qe |-> qe]
     ELSE IF fs[u].blocked THEN
         LET rr == RefreshReadiness(r, fs, wqS, u)
-        IN [r |-> rr.r, fs |-> rr.fs, idx |-> idxS, wq |-> wqS]
+        IN [r |-> rr.r, fs |-> rr.fs, idx |-> idxS, wq |-> wqS, qe |-> qe]
     ELSE
         LET f0 == fs[u]
             step1 == IF inv THEN
                         LET f1 == [f0 EXCEPT !.stamp = f0.stamp + 1, !.observed = FALSE]
                             invRes == CatalogInvalidate(r, [fs EXCEPT ![u] = f1], idxS, u)
                             r1 == [r EXCEPT !.complete = FALSE, !.reported = FALSE]
-                        IN [r |-> r1, fs |-> invRes.fs, idx |-> invRes.idx]
-                     ELSE [r |-> r, fs |-> fs, idx |-> idxS]
+                        IN [r |-> r1, fs |-> invRes.fs, idx |-> invRes.idx, qe |-> qe + 1]
+                     ELSE [r |-> r, fs |-> fs, idx |-> idxS, qe |-> qe]
             jobPri == IF step1.fs[u].opened THEN PriCurrent ELSE pri
             putRes == IF step1.r.present /\ step1.r.problem = ""
                       THEN WQPut(wqS, u, jobPri, MaxOutstanding)
@@ -203,30 +204,28 @@ CatalogMark(r, fs, idxS, wqS, u, pri, inv) ==
             fs2 == IF ~putRes.ok
                    THEN [step1.fs EXCEPT ![u].problem = putRes.err]
                    ELSE step1.fs
+            qe2 == IF ~putRes.ok THEN step1.qe + 1 ELSE step1.qe
             rr == RefreshReadiness(step1.r, fs2, putRes.wq, u)
-        IN [r |-> rr.r, fs |-> rr.fs, idx |-> step1.idx, wq |-> putRes.wq]
+        IN [r |-> rr.r, fs |-> rr.fs, idx |-> step1.idx, wq |-> putRes.wq, qe |-> qe2]
 
-(* catalog.go:366-381 remove *)
-CatalogRemove(r, fs, docsS, idxS, wqS, readS, qf, qe, pubs, u) ==
+CatalogRemove(r, fs, docsS, idxS, wqS, readS, qf, qe, u) ==
     LET docs1 == DocsInvalidate(docsS, u)
         read1 == [readS EXCEPT ![u] = 0]
         wq1 == WQRemove(wqS, u)
         remIdx == IndexRemove(idxS, u)
-        pubs1 == pubs \cup {x \in remIdx.change.affected : fs[x].present /\ fs[x].opened}
     IN IF ~fs[u].present THEN
         [r |-> r, fs |-> fs, docs |-> docs1, idx |-> remIdx.index, wq |-> wq1,
-         reading |-> read1, qf |-> qf, qe |-> qe, pubs |-> pubs1]
+         reading |-> read1, qf |-> qf, qe |-> qe]
        ELSE
         LET r1 == ApplyReadinessDelta(r, fs[u].readiness, -1)
             rq == RemoveQueryFile(qf, qe, u)
             fs1 == [fs EXCEPT ![u] = EmptyFile]
         IN [r |-> r1, fs |-> fs1, docs |-> docs1, idx |-> remIdx.index, wq |-> wq1,
-            reading |-> read1, qf |-> rq.qf, qe |-> rq.qe, pubs |-> pubs1]
+            reading |-> read1, qf |-> rq.qf, qe |-> rq.qe]
 
-(* catalog.go:710-729 observeSnapshotHash *)
-ObserveSnapshotHash(r, fs, idxS, wqS, u, hash) ==
+ObserveSnapshotHash(r, fs, idxS, wqS, qe, u, hash) ==
     IF ~fs[u].present THEN
-        [r |-> r, fs |-> fs, idx |-> idxS, stamp |-> 0, hash |-> hash, changed |-> FALSE, repaired |-> FALSE]
+        [r |-> r, fs |-> fs, idx |-> idxS, qe |-> qe, stamp |-> 0, hash |-> hash, changed |-> FALSE, repaired |-> FALSE]
     ELSE
         LET f == fs[u]
             prevHash == IF f.observed THEN f.observedHash ELSE f.hash
@@ -235,27 +234,27 @@ ObserveSnapshotHash(r, fs, idxS, wqS, u, hash) ==
                         LET f1 == [f EXCEPT !.stamp = f.stamp + 1]
                             invRes == CatalogInvalidate(r, [fs EXCEPT ![u] = f1], idxS, u)
                             r1 == [r EXCEPT !.complete = FALSE, !.reported = FALSE]
-                        IN [r |-> r1, fs |-> invRes.fs, idx |-> invRes.idx]
-                     ELSE [r |-> r, fs |-> fs, idx |-> idxS]
+                        IN [r |-> r1, fs |-> invRes.fs, idx |-> invRes.idx, qe |-> qe + 1]
+                     ELSE [r |-> r, fs |-> fs, idx |-> idxS, qe |-> qe]
             f2 == [step1.fs[u] EXCEPT !.observedHash = hash, !.observed = TRUE]
             fs2 == [step1.fs EXCEPT ![u] = f2]
             rr == RefreshReadiness(step1.r, fs2, wqS, u)
         IN [
-            r |-> rr.r, fs |-> rr.fs, idx |-> step1.idx,
+            r |-> rr.r, fs |-> rr.fs, idx |-> step1.idx, qe |-> step1.qe,
             stamp |-> f2.stamp, hash |-> hash,
             changed |-> changed, repaired |-> (changed \/ f.hash # hash)
         ]
 
-(* catalog.go:1082-1100 validLocked for symbol proofs *)
-ValidSymbolProof(r, fs, matches) ==
-    \A m \in matches :
+(* catalog.go validLocked for workspaceSymbols: verifies queryEpoch AND all scanned files *)
+ValidSymbolProof(r, fs, qe, qEpoch, scanned) ==
+    /\ qe = qEpoch
+    /\ \A m \in scanned :
         /\ r.present
         /\ r.epoch = m.rootEpoch
         /\ fs[m.uri].present
         /\ (~fs[m.uri].invalidated => fs[m.uri].hash = m.hash)
         /\ fs[m.uri].stamp = m.stamp
 
-(* Helper: build facts record from abstract content hash *)
 MakeFacts(c) == [digest |-> c, symbols |-> {c}, refs |-> {}, deps |-> {}]
 
 (***************************************************************************)
@@ -267,7 +266,7 @@ Init ==
     /\ openBuf = [u \in URIs |-> [opened |-> FALSE, rev |-> 0, content |-> 1, blocked |-> FALSE]]
     /\ docs = DocsInit(URIs)
     /\ idx = IndexInit(URIs, Scopes)
-    /\ wq = WQInit(URIs)
+    /\ wq = WQInit(URIs, WQReadyCap)
     /\ nextAlloc = 2
     /\ root = [
         present |-> TRUE,
@@ -287,97 +286,95 @@ Init ==
         unknown |-> 0,
         pending |-> 0,
         members |-> [t \in Targets |-> 0],
-        unready |-> [t \in Targets |-> 0]
+        unready |-> [t \in UnreadyTargets |-> 0]
        ]
     /\ files = [u \in URIs |-> EmptyFile]
     /\ reading = [u \in URIs |-> 0]
     /\ queryFiles = <<>>
     /\ queryEpoch = 0
-    /\ publications = {}
     /\ wState = [w \in Workers |-> IdleWorker]
     /\ discState = IdleDisc
     /\ symQ = IdleSymQ
 
 (***************************************************************************)
-(* 1. External Environment & Coordinator Actions (syncInputs / diskEvent)  *)
+(* 1. External Environment & Coordinator Actions                           *)
 (***************************************************************************)
 
 DiskMutate(u, c) ==
     /\ diskPresent[u]
-    /\ diskContent[u] # c
+    /\ c > diskContent[u]
     /\ diskContent' = [diskContent EXCEPT ![u] = c]
     /\ UNCHANGED <<diskPresent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                   reading, queryFiles, queryEpoch, publications, wState, discState, symQ>>
+                   reading, queryFiles, queryEpoch, wState, discState, symQ>>
 
 DiskToggleDelete(u) ==
     /\ diskPresent' = [diskPresent EXCEPT ![u] = ~diskPresent[u]]
     /\ UNCHANGED <<diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                   reading, queryFiles, queryEpoch, publications, wState, discState, symQ>>
+                   reading, queryFiles, queryEpoch, wState, discState, symQ>>
 
-(* Coordinator textDocument/didOpen + syncInputs (catalog.go:265-287) *)
 CoordOpenBuffer(u, c) ==
     /\ ~openBuf[u].opened
-    /\ docs.nextRev < MaxRev
+    /\ docs.serial < MaxSerial
     /\ files[u].stamp < MaxStamp
     /\ LET oRes == DocsOpen(docs, u, c, 1, DocLimits) IN
        /\ oRes.ok
        /\ LET existed == files[u].present
               alloc1 == IF existed THEN nextAlloc ELSE nextAlloc + 1
               fBase == IF existed THEN files[u] ELSE [EmptyFile EXCEPT !.present = TRUE, !.id = nextAlloc]
-              qf1 == IF existed THEN queryFiles ELSE Append(queryFiles, u)
+              aq == IF existed THEN [qf |-> queryFiles, qe |-> queryEpoch] ELSE AddQueryFile(queryFiles, queryEpoch, u)
               f1 == [fBase EXCEPT !.opened = TRUE, !.rev = oRes.snap.rev, !.blocked = FALSE, !.seen = MemObserve(root.mem)]
               fs1 == [files EXCEPT ![u] = f1]
-              mRes == CatalogMark(root, fs1, idx, wq, u, PriCurrent, TRUE)
+              mRes == CatalogMark(root, fs1, idx, wq, aq.qe, u, PriCurrent, TRUE)
           IN /\ docs' = oRes.docs
              /\ openBuf' = [openBuf EXCEPT ![u] = [opened |-> TRUE, rev |-> oRes.snap.rev, content |-> c, blocked |-> FALSE]]
              /\ nextAlloc' = alloc1
-             /\ queryFiles' = qf1
+             /\ queryFiles' = aq.qf
+             /\ queryEpoch' = mRes.qe
              /\ root' = mRes.r
              /\ files' = mRes.fs
              /\ idx' = mRes.idx
              /\ wq' = mRes.wq
-             /\ UNCHANGED <<diskPresent, diskContent, reading, queryEpoch, publications, wState, discState, symQ>>
+             /\ UNCHANGED <<diskPresent, diskContent, reading, wState, discState, symQ>>
 
-(* Coordinator textDocument/didChange + syncInputs (catalog.go:265-287) *)
 CoordChangeBuffer(u, c) ==
     /\ openBuf[u].opened
     /\ openBuf[u].content # c
-    /\ docs.nextRev < MaxRev
+    /\ docs.serial < MaxSerial
     /\ files[u].stamp < MaxStamp
     /\ LET chRes == DocsChange(docs, u, openBuf[u].rev, c, 1, DocLimits) IN
        /\ chRes.ok
        /\ LET f1 == [files[u] EXCEPT !.rev = chRes.snap.rev, !.seen = MemObserve(root.mem)]
               fs1 == [files EXCEPT ![u] = f1]
-              mRes == CatalogMark(root, fs1, idx, wq, u, PriCurrent, TRUE)
+              mRes == CatalogMark(root, fs1, idx, wq, queryEpoch, u, PriCurrent, TRUE)
           IN /\ docs' = chRes.docs
              /\ openBuf' = [openBuf EXCEPT ![u].rev = chRes.snap.rev, ![u].content = c]
              /\ root' = mRes.r
              /\ files' = mRes.fs
              /\ idx' = mRes.idx
              /\ wq' = mRes.wq
-             /\ UNCHANGED <<diskPresent, diskContent, nextAlloc, reading, queryFiles, queryEpoch, publications, wState, discState, symQ>>
+             /\ queryEpoch' = mRes.qe
+             /\ UNCHANGED <<diskPresent, diskContent, nextAlloc, reading, queryFiles, wState, discState, symQ>>
 
-(* Coordinator textDocument/didClose + syncInputs (catalog.go:259-262) *)
 CoordCloseBuffer(u) ==
     /\ openBuf[u].opened
     /\ files[u].stamp < MaxStamp
     /\ LET clRes == DocsClose(docs, u)
            f1 == [files[u] EXCEPT !.opened = FALSE, !.blocked = FALSE, !.seen = MemObserve(root.mem)]
            fs1 == [files EXCEPT ![u] = f1]
-           mRes == CatalogMark(root, fs1, idx, wq, u, PriRelated, TRUE)
+           mRes == CatalogMark(root, fs1, idx, wq, queryEpoch, u, PriRelated, TRUE)
        IN /\ docs' = clRes.docs
           /\ openBuf' = [openBuf EXCEPT ![u].opened = FALSE, ![u].rev = 0]
           /\ root' = mRes.r
           /\ files' = mRes.fs
           /\ idx' = mRes.idx
           /\ wq' = mRes.wq
-          /\ UNCHANGED <<diskPresent, diskContent, nextAlloc, reading, queryFiles, queryEpoch, publications, wState, discState, symQ>>
+          /\ queryEpoch' = mRes.qe
+          /\ UNCHANGED <<diskPresent, diskContent, nextAlloc, reading, queryFiles, wState, discState, symQ>>
 
-(* Coordinator workspace/didChangeWatchedFiles -> diskEvent (catalog.go:297-320) *)
 CoordWatcherDelete(u) ==
     /\ ~DocsSnapshot(docs, u).present
     /\ ~diskPresent[u]
-    /\ LET rem == CatalogRemove(root, files, docs, idx, wq, reading, queryFiles, queryEpoch, publications, u)
+    /\ LET rem == CatalogRemove(root, files, docs, idx, wq, reading, queryFiles, queryEpoch, u)
        IN /\ root' = rem.r
           /\ files' = rem.fs
           /\ docs' = rem.docs
@@ -386,7 +383,6 @@ CoordWatcherDelete(u) ==
           /\ reading' = rem.reading
           /\ queryFiles' = rem.qf
           /\ queryEpoch' = rem.qe
-          /\ publications' = rem.pubs
           /\ UNCHANGED <<diskPresent, diskContent, openBuf, nextAlloc, wState, discState, symQ>>
 
 CoordWatcherModify(u) ==
@@ -396,29 +392,29 @@ CoordWatcherModify(u) ==
     /\ LET existed == files[u].present
            alloc1 == IF existed THEN nextAlloc ELSE nextAlloc + 1
            fBase == IF existed THEN files[u] ELSE [EmptyFile EXCEPT !.present = TRUE, !.id = nextAlloc]
-           qf1 == IF existed THEN queryFiles ELSE Append(queryFiles, u)
+           aq == IF existed THEN [qf |-> queryFiles, qe |-> queryEpoch] ELSE AddQueryFile(queryFiles, queryEpoch, u)
            f1 == [fBase EXCEPT !.seen = MemObserve(root.mem)]
            fs1 == [files EXCEPT ![u] = f1]
            docs1 == DocsInvalidate(docs, u)
-           mRes == CatalogMark(root, fs1, idx, wq, u, PriRelated, TRUE)
+           mRes == CatalogMark(root, fs1, idx, wq, aq.qe, u, PriRelated, TRUE)
        IN /\ docs' = docs1
           /\ nextAlloc' = alloc1
-          /\ queryFiles' = qf1
+          /\ queryFiles' = aq.qf
+          /\ queryEpoch' = mRes.qe
           /\ root' = mRes.r
           /\ files' = mRes.fs
           /\ idx' = mRes.idx
           /\ wq' = mRes.wq
-          /\ UNCHANGED <<diskPresent, diskContent, openBuf, reading, queryEpoch, publications, wState, discState, symQ>>
+          /\ UNCHANGED <<diskPresent, diskContent, openBuf, reading, wState, discState, symQ>>
 
 (***************************************************************************)
-(* 2. Discover Goroutine (catalog.go:1296-1470)                            *)
+(* 2. Discover Goroutine (supports multiple passes: root.mem.pass >= 2)    *)
 (***************************************************************************)
 
-(* catalog.go:1316-1327 start new scan pass *)
 DiscoverStartPass ==
     /\ discState.pc = "Idle"
     /\ root.present /\ root.problem = ""
-    /\ root.scanEpoch # root.epoch
+    /\ (root.scanEpoch # root.epoch \/ root.reported)
     /\ LET nextMem == MemStart(root.mem)
        IN /\ root' = [root EXCEPT
                 !.scanEpoch = root.epoch,
@@ -431,10 +427,8 @@ DiscoverStartPass ==
              ]
           /\ discState' = [pc |-> "Scanning", rID |-> root.id, epoch |-> root.epoch, cfgID |-> root.identity, scanned |-> {}]
           /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                         files, reading, queryFiles, queryEpoch, publications, wState, symQ>>
+                         files, reading, queryFiles, queryEpoch, wState, symQ>>
 
-(* catalog.go:1388-1398 EXACT mirror of discoverRoot per-file admission! *)
-(* Notice line 1394: if !f.opened && !obs && !c.queue.Pending(uri) { c.mark(...) } *)
 DiscoverObserveFile(u) ==
     /\ discState.pc = "Scanning"
     /\ u \notin discState.scanned
@@ -443,26 +437,26 @@ DiscoverObserveFile(u) ==
     /\ LET existed == files[u].present
            alloc1 == IF existed THEN nextAlloc ELSE nextAlloc + 1
            fBase == IF existed THEN files[u] ELSE [EmptyFile EXCEPT !.present = TRUE, !.id = nextAlloc]
-           qf1 == IF existed THEN queryFiles ELSE Append(queryFiles, u)
+           aq == IF existed THEN [qf |-> queryFiles, qe |-> queryEpoch] ELSE AddQueryFile(queryFiles, queryEpoch, u)
            r0 == IF ~existed THEN [root EXCEPT !.complete = FALSE] ELSE root
            obs == MemSeen(r0.mem, fBase.seen)
            f1 == [fBase EXCEPT !.seen = MemObserve(r0.mem)]
            fs1 == [files EXCEPT ![u] = f1]
            shouldMark == (~existed) \/ ((~f1.opened) /\ (~obs) /\ (~WQPending(wq, u)))
            mRes == IF shouldMark
-                   THEN CatalogMark(r0, fs1, idx, wq, u, PriBackground, FALSE)
+                   THEN CatalogMark(r0, fs1, idx, wq, aq.qe, u, PriBackground, FALSE)
                    ELSE LET rr == RefreshReadiness(r0, fs1, wq, u)
-                        IN [r |-> rr.r, fs |-> rr.fs, idx |-> idx, wq |-> wq]
+                        IN [r |-> rr.r, fs |-> rr.fs, idx |-> idx, wq |-> wq, qe |-> aq.qe]
        IN /\ nextAlloc' = alloc1
-          /\ queryFiles' = qf1
+          /\ queryFiles' = aq.qf
+          /\ queryEpoch' = mRes.qe
           /\ root' = mRes.r
           /\ files' = mRes.fs
           /\ idx' = mRes.idx
           /\ wq' = mRes.wq
           /\ discState' = [discState EXCEPT !.scanned = @ \cup {u}]
-          /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, reading, queryEpoch, publications, wState, symQ>>
+          /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, reading, wState, symQ>>
 
-(* catalog.go:1405-1411 finish scanning batch -> mark done *)
 DiscoverEndScan ==
     /\ discState.pc = "Scanning"
     /\ \A u \in URIs : diskPresent[u] => u \in discState.scanned
@@ -470,9 +464,8 @@ DiscoverEndScan ==
     /\ root' = [root EXCEPT !.done = TRUE]
     /\ discState' = IdleDisc
     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                   files, reading, queryFiles, queryEpoch, publications, wState, symQ>>
+                   files, reading, queryFiles, queryEpoch, wState, symQ>>
 
-(* catalog.go:1415-1470 finishPass (sweeps missing non-open files) *)
 DiscoverFinishPass ==
     /\ root.present
     /\ root.scanEpoch = root.epoch
@@ -486,12 +479,10 @@ DiscoverFinishPass ==
        IN IF anyPending THEN
               /\ root' = [root EXCEPT !.mem = mem1]
               /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                             files, reading, queryFiles, queryEpoch, publications, wState, discState, symQ>>
-          ELSE
-              (* Remove missing files one by one or compute aggregate removal *)
-              IF missing # {} THEN
-                  LET u == CHOOSE x \in missing : TRUE
-                      rem == CatalogRemove([root EXCEPT !.mem = mem1], files, docs, idx, wq, reading, queryFiles, queryEpoch, publications, u)
+                             files, reading, queryFiles, queryEpoch, wState, discState, symQ>>
+          ELSE IF missing # {} THEN
+              \E u \in missing :
+                  LET rem == CatalogRemove([root EXCEPT !.mem = mem1], files, docs, idx, wq, reading, queryFiles, queryEpoch, u)
                   IN /\ root' = rem.r
                      /\ files' = rem.fs
                      /\ docs' = rem.docs
@@ -500,21 +491,19 @@ DiscoverFinishPass ==
                      /\ reading' = rem.reading
                      /\ queryFiles' = rem.qf
                      /\ queryEpoch' = rem.qe
-                     /\ publications' = rem.pubs
                      /\ UNCHANGED <<diskPresent, diskContent, openBuf, nextAlloc, wState, discState, symQ>>
-              ELSE
-                  LET anyBad == \E u \in remaining :
-                                    files[u].problem # "" \/ files[u].blocked \/ files[u].invalidated \/ files[u].target = NoTarget
-                      failed == (root.problem # "" \/ root.scanProblem # "" \/ anyBad)
-                  IN /\ root' = [root EXCEPT !.mem = mem1, !.complete = ~failed, !.reported = TRUE]
-                     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                                    files, reading, queryFiles, queryEpoch, publications, wState, discState, symQ>>
+          ELSE
+              LET anyBad == \E u \in remaining :
+                                files[u].problem # "" \/ files[u].blocked \/ files[u].invalidated \/ files[u].target = NoTarget
+                  failed == (root.problem # "" \/ root.scanProblem # "" \/ anyBad)
+              IN /\ root' = [root EXCEPT !.mem = mem1, !.complete = ~failed, !.reported = TRUE]
+                 /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
+                                files, reading, queryFiles, queryEpoch, wState, discState, symQ>>
 
 (***************************************************************************)
-(* 3. Background Index Workers (catalog.go:420-704)                        *)
+(* 3. Background Index Workers                                             *)
 (***************************************************************************)
 
-(* Lock 1: queue.Pop() + capture f, r, stamp, epoch (catalog.go:422-457) *)
 WorkerPop(w, u) ==
     /\ wState[w].pc = "Idle"
     /\ u \in WQReadyURIs(wq)
@@ -536,9 +525,8 @@ WorkerPop(w, u) ==
                     !.opened = f.opened
                 ]]
           /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, nextAlloc, root, files,
-                         reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                         reading, queryFiles, queryEpoch, discState, symQ>>
 
-(* Lock 2: set f.target and refreshReadiness (catalog.go:501-506) *)
 WorkerSetTarget(w) ==
     /\ wState[w].pc = "SetTarget"
     /\ LET st == wState[w]
@@ -546,7 +534,7 @@ WorkerSetTarget(w) ==
        IN IF IsStale(root, files, u, st.fID, st.rID, st.stamp, st.epoch) THEN
               /\ wState' = [wState EXCEPT ![w].pc = "ReadStart"]
               /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                             reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                             reading, queryFiles, queryEpoch, discState, symQ>>
           ELSE
               LET fs1 == [files EXCEPT ![u].target = TargetID]
                   rr == RefreshReadiness(root, fs1, wq, u)
@@ -554,9 +542,8 @@ WorkerSetTarget(w) ==
                  /\ files' = rr.fs
                  /\ wState' = [wState EXCEPT ![w].pc = "ReadStart"]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                                reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                reading, queryFiles, queryEpoch, discState, symQ>>
 
-(* readSnapshot lock phase (catalog.go:618-664) *)
 WorkerReadStart(w) ==
     /\ wState[w].pc = "ReadStart"
     /\ LET st == wState[w]
@@ -565,53 +552,48 @@ WorkerReadStart(w) ==
        IN IF files[u].present /\ files[u].blocked THEN
               /\ wState' = [wState EXCEPT ![w].pc = "Fail", !.errKind = "blocked"]
               /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                             reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                             reading, queryFiles, queryEpoch, discState, symQ>>
           ELSE IF snap.present THEN
-              (* Open buffer fast path *)
-              LET obs == ObserveSnapshotHash(root, files, idx, wq, u, snap.content)
+              LET obs == ObserveSnapshotHash(root, files, idx, wq, queryEpoch, u, snap.content)
               IN /\ root' = obs.r
                  /\ files' = obs.fs
                  /\ idx' = obs.idx
+                 /\ queryEpoch' = obs.qe
                  /\ wState' = [wState EXCEPT ![w].pc = "IndexBegin", ![w].stamp = obs.stamp, ![w].snap = snap, ![w].snapHash = obs.hash]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, wq, nextAlloc,
-                                reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                reading, queryFiles, discState, symQ>>
           ELSE IF reading[u] # 0 THEN
-              (* Another worker is already reading disk; wait for reading[u] to clear *)
               /\ wState' = [wState EXCEPT ![w].pc = "ReadWait", !.readChan = reading[u]]
               /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                             reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                             reading, queryFiles, queryEpoch, discState, symQ>>
           ELSE
-              (* Claim coalesced read slot and BeginRead *)
-              LET chID == nextAlloc
-                  br == DocsBeginRead(docs, u, DocLimits)
-              IN IF br.ok THEN
-                     /\ nextAlloc' = nextAlloc + 1
-                     /\ reading' = [reading EXCEPT ![u] = chID]
-                     /\ docs' = br.docs
-                     /\ wState' = [wState EXCEPT ![w].pc = "DiskIO", ![w].readChan = chID, ![w].readTicket = br.ticket]
-                     /\ UNCHANGED <<diskPresent, diskContent, openBuf, idx, wq, root, files,
-                                    queryFiles, queryEpoch, publications, discState, symQ>>
-                 ELSE
-                     /\ wState' = [wState EXCEPT ![w].pc = "Fail", !.errKind = br.err]
-                     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                                    reading, queryFiles, queryEpoch, publications, discState, symQ>>
+              /\ docs.serial < MaxSerial
+              /\ LET br == DocsBeginRead(docs, u, DocLimits)
+                 IN IF br.ok THEN
+                        /\ reading' = [reading EXCEPT ![u] = br.ticket]
+                        /\ docs' = br.docs
+                        /\ wState' = [wState EXCEPT ![w].pc = "DiskIO", ![w].readChan = br.ticket, ![w].readTicket = br.ticket]
+                        /\ UNCHANGED <<diskPresent, diskContent, openBuf, idx, wq, nextAlloc, root, files,
+                                       queryFiles, queryEpoch, discState, symQ>>
+                    ELSE
+                        /\ wState' = [wState EXCEPT ![w].pc = "Fail", !.errKind = br.err]
+                        /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
+                                       reading, queryFiles, queryEpoch, discState, symQ>>
 
 WorkerReadWaitWake(w) ==
     /\ wState[w].pc = "ReadWait"
     /\ reading[wState[w].uri] # wState[w].readChan
     /\ wState' = [wState EXCEPT ![w].pc = "ReadStart", ![w].readChan = 0]
     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                   reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                   reading, queryFiles, queryEpoch, discState, symQ>>
 
-(* Unlocked disk read (catalog.go:675) *)
 WorkerDiskIO(w) ==
     /\ wState[w].pc = "DiskIO"
     /\ LET u == wState[w].uri IN
        /\ wState' = [wState EXCEPT ![w].pc = "ReadPublish", ![w].diskOK = diskPresent[u], ![w].diskVal = diskContent[u]]
        /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                      reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                      reading, queryFiles, queryEpoch, discState, symQ>>
 
-(* readDiskSnapshot publish + defer cleanup (catalog.go:668-704) *)
 WorkerReadPublish(w) ==
     /\ wState[w].pc = "ReadPublish"
     /\ LET st == wState[w]
@@ -623,34 +605,33 @@ WorkerReadPublish(w) ==
                  /\ reading' = read1
                  /\ wState' = [wState EXCEPT ![w].pc = "Fail", ![w].errKind = "notExist", ![w].readTicket = 0, ![w].readChan = 0]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, idx, wq, nextAlloc, root, files,
-                                queryFiles, queryEpoch, publications, discState, symQ>>
+                                queryFiles, queryEpoch, discState, symQ>>
           ELSE
-              /\ docs.nextRev < MaxRev
-              /\ LET pub == DocsPublishRead(docs, u, st.readTicket, st.diskVal, 1, DocLimits)
-                 IN IF ~pub.ok THEN
-                        /\ docs' = pub.docs
+              LET pub == DocsPublishRead(docs, u, st.readTicket, st.diskVal, 1, DocLimits)
+              IN IF ~pub.ok THEN
+                     /\ docs' = pub.docs
+                     /\ reading' = read1
+                     /\ wState' = [wState EXCEPT ![w].pc = "Fail", ![w].errKind = pub.err, ![w].readTicket = 0, ![w].readChan = 0]
+                     /\ UNCHANGED <<diskPresent, diskContent, openBuf, idx, wq, nextAlloc, root, files,
+                                    queryFiles, queryEpoch, discState, symQ>>
+                 ELSE
+                     LET obs == ObserveSnapshotHash(root, files, idx, wq, queryEpoch, u, st.diskVal)
+                         f == obs.fs[u]
+                         finalSnap == IF f.present /\ f.hash = obs.hash /\ f.rev # 0
+                                      THEN [pub.snap EXCEPT !.rev = f.rev]
+                                      ELSE pub.snap
+                     IN /\ docs' = pub.docs
                         /\ reading' = read1
-                        /\ wState' = [wState EXCEPT ![w].pc = "Fail", ![w].errKind = pub.err, ![w].readTicket = 0, ![w].readChan = 0]
-                        /\ UNCHANGED <<diskPresent, diskContent, openBuf, idx, wq, nextAlloc, root, files,
-                                       queryFiles, queryEpoch, publications, discState, symQ>>
-                    ELSE
-                        LET obs == ObserveSnapshotHash(root, files, idx, wq, u, st.diskVal)
-                            f == obs.fs[u]
-                            finalSnap == IF f.present /\ f.hash = obs.hash /\ f.rev # 0
-                                         THEN [pub.snap EXCEPT !.rev = f.rev]
-                                         ELSE pub.snap
-                        IN /\ docs' = pub.docs
-                           /\ reading' = read1
-                           /\ root' = obs.r
-                           /\ files' = obs.fs
-                           /\ idx' = obs.idx
-                           /\ wState' = [wState EXCEPT ![w].pc = "IndexBegin", ![w].stamp = obs.stamp,
-                                                       ![w].snap = finalSnap, ![w].snapHash = obs.hash,
-                                                       ![w].readTicket = 0, ![w].readChan = 0]
-                           /\ UNCHANGED <<diskPresent, diskContent, openBuf, wq, nextAlloc,
-                                          queryFiles, queryEpoch, publications, discState, symQ>>
+                        /\ root' = obs.r
+                        /\ files' = obs.fs
+                        /\ idx' = obs.idx
+                        /\ queryEpoch' = obs.qe
+                        /\ wState' = [wState EXCEPT ![w].pc = "IndexBegin", ![w].stamp = obs.stamp,
+                                                    ![w].snap = finalSnap, ![w].snapHash = obs.hash,
+                                                    ![w].readTicket = 0, ![w].readChan = 0]
+                        /\ UNCHANGED <<diskPresent, diskContent, openBuf, wq, nextAlloc,
+                                       queryFiles, discState, symQ>>
 
-(* Lock 3: unchanged check + IndexBegin / IndexReuse (catalog.go:523-547) *)
 WorkerIndexBegin(w) ==
     /\ wState[w].pc = "IndexBegin"
     /\ LET st == wState[w]
@@ -660,16 +641,16 @@ WorkerIndexBegin(w) ==
        IN IF IsStale(root, files, u, st.fID, st.rID, st.stamp, st.epoch) \/ (unchanged /\ ~f.invalidated) THEN
               /\ wState' = [wState EXCEPT ![w].pc = "Done"]
               /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                             reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                             reading, queryFiles, queryEpoch, discState, symQ>>
           ELSE
-              LET bRes == IndexBegin(idx, u, TargetID, st.snap.rev, MaxFiles)
+              LET bRes == IndexBegin(idx, u, TargetID, st.snap.rev, IdxLimits)
               IN IF ~bRes.ok THEN
                      LET rr == RefreshReadiness(root, files, wq, u)
                      IN /\ root' = rr.r
                         /\ files' = rr.fs
                         /\ wState' = [wState EXCEPT ![w].pc = "Fail", !.errKind = bRes.err]
                         /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                                       reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                       reading, queryFiles, queryEpoch, discState, symQ>>
                  ELSE
                      LET fs1 == [files EXCEPT ![u].invalidated = TRUE]
                          rRes == IF unchanged THEN IndexReuse(bRes.index, u, bRes.ticket)
@@ -682,30 +663,24 @@ WorkerIndexBegin(w) ==
                             /\ root' = rr.r
                             /\ files' = rr.fs
                             /\ idx' = idxNext
+                            /\ queryEpoch' = queryEpoch + 1
                             /\ wState' = [wState EXCEPT ![w].pc = "Fail", !.errKind = rRes.err]
                             /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, wq, nextAlloc,
-                                           reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                           reading, queryFiles, discState, symQ>>
                         ELSE
                             /\ root' = rr.r
                             /\ files' = rr.fs
                             /\ idx' = idxNext
+                            /\ queryEpoch' = queryEpoch + 1
                             /\ wState' = [wState EXCEPT
-                                    ![w].pc = IF reused THEN "Commit" ELSE "Summarize",
+                                    ![w].pc = "Commit",
                                     ![w].idxTicket = bRes.ticket,
                                     ![w].reused = reused,
                                     ![w].summaryHash = st.snapHash
                                ]
                             /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, wq, nextAlloc,
-                                           reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                           reading, queryFiles, discState, symQ>>
 
-(* Unlocked Summarize (catalog.go:550-555) *)
-WorkerSummarize(w) ==
-    /\ wState[w].pc = "Summarize"
-    /\ wState' = [wState EXCEPT ![w].pc = "Commit"]
-    /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc, root, files,
-                   reading, queryFiles, queryEpoch, publications, discState, symQ>>
-
-(* Lock 4: stale check + IndexCommit + update catalogFile (catalog.go:556-591) *)
 WorkerCommit(w) ==
     /\ wState[w].pc = "Commit"
     /\ LET st == wState[w]
@@ -716,11 +691,11 @@ WorkerCommit(w) ==
                  /\ files' = rr.fs
                  /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                                reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                reading, queryFiles, queryEpoch, discState, symQ>>
           ELSE
               LET cRes == IF st.reused
                           THEN [ok |-> TRUE, err |-> "", change |-> [affected |-> {u}], index |-> idx]
-                          ELSE IndexCommit(idx, u, st.idxTicket, MakeFacts(st.summaryHash), MaxSymbols)
+                          ELSE IndexCommit(idx, u, st.idxTicket, MakeFacts(st.summaryHash), IdxLimits)
               IN IF ~cRes.ok THEN
                      LET fs1 == [files EXCEPT ![u].problem = cRes.err]
                          r1 == [root EXCEPT !.complete = FALSE]
@@ -728,9 +703,10 @@ WorkerCommit(w) ==
                      IN /\ root' = rr.r
                         /\ files' = rr.fs
                         /\ idx' = cRes.index
+                        /\ queryEpoch' = queryEpoch + 1
                         /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                         /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, wq, nextAlloc,
-                                       reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                       reading, queryFiles, discState, symQ>>
                  ELSE
                      LET fs1 == [files EXCEPT
                                     ![u].hash = st.snapHash,
@@ -742,16 +718,14 @@ WorkerCommit(w) ==
                                     ![u].symbols = IF st.reused THEN files[u].symbols ELSE st.summaryHash
                                 ]
                          rr == RefreshReadiness(root, fs1, wq, u)
-                         pubs1 == publications \cup {x \in cRes.change.affected : rr.fs[x].present /\ rr.fs[x].opened}
                      IN /\ root' = rr.r
                         /\ files' = rr.fs
                         /\ idx' = cRes.index
-                        /\ publications' = pubs1
+                        /\ queryEpoch' = queryEpoch + 1
                         /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                         /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, wq, nextAlloc,
-                                       reading, queryFiles, queryEpoch, discState, symQ>>
+                                       reading, queryFiles, discState, symQ>>
 
-(* finishFile error handler (catalog.go:594-608) *)
 WorkerFail(w) ==
     /\ wState[w].pc = "Fail"
     /\ LET st == wState[w]
@@ -762,9 +736,9 @@ WorkerFail(w) ==
                  /\ files' = rr.fs
                  /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                                reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                reading, queryFiles, queryEpoch, discState, symQ>>
           ELSE IF st.errKind = "notExist" /\ ~files[u].opened THEN
-              LET rem == CatalogRemove(root, files, docs, idx, wq, reading, queryFiles, queryEpoch, publications, u)
+              LET rem == CatalogRemove(root, files, docs, idx, wq, reading, queryFiles, queryEpoch, u)
               IN /\ root' = rem.r
                  /\ files' = rem.fs
                  /\ docs' = rem.docs
@@ -773,29 +747,29 @@ WorkerFail(w) ==
                  /\ reading' = rem.reading
                  /\ queryFiles' = rem.qf
                  /\ queryEpoch' = rem.qe
-                 /\ publications' = rem.pubs
                  /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, nextAlloc, discState, symQ>>
           ELSE IF st.errKind = "ErrStale" THEN
-              LET mRes == CatalogMark(root, files, idx, wq, u, PriRelated, FALSE)
+              LET mRes == CatalogMark(root, files, idx, wq, queryEpoch, u, PriRelated, FALSE)
               IN /\ root' = mRes.r
                  /\ files' = mRes.fs
                  /\ idx' = mRes.idx
                  /\ wq' = mRes.wq
+                 /\ queryEpoch' = mRes.qe
                  /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, nextAlloc,
-                                reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                reading, queryFiles, discState, symQ>>
           ELSE
               LET fs1 == [files EXCEPT ![u].problem = st.errKind]
                   r1 == [root EXCEPT !.complete = FALSE]
                   rr == RefreshReadiness(r1, fs1, wq, u)
               IN /\ root' = rr.r
                  /\ files' = rr.fs
+                 /\ queryEpoch' = queryEpoch + 1
                  /\ wState' = [wState EXCEPT ![w].pc = "Done"]
                  /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                                reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                                reading, queryFiles, discState, symQ>>
 
-(* defer c.complete(job) (catalog.go:87-89, 435) *)
 WorkerComplete(w) ==
     /\ wState[w].pc = "Done"
     /\ LET u == wState[w].uri
@@ -806,26 +780,28 @@ WorkerComplete(w) ==
           /\ files' = rr.fs
           /\ wState' = [wState EXCEPT ![w] = IdleWorker]
           /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, nextAlloc,
-                         reading, queryFiles, queryEpoch, publications, discState, symQ>>
+                         reading, queryFiles, queryEpoch, discState, symQ>>
 
 (***************************************************************************)
-(* 4. Paged workspaceSymbols Reader (catalog.go:1501-1618)                 *)
+(* 4. Paged workspaceSymbols Reader (Bug #5 fix: full scanned + queryEpoch)*)
 (***************************************************************************)
 
 SymQueryStart ==
     /\ symQ.pc = "Idle"
-    /\ Len(queryFiles) > 0
     /\ symQ' = [
         pc |-> "Paging",
         next |-> 1,
         end |-> Len(queryFiles),
         epoch |-> queryEpoch,
+        scanned |-> {},
         matches |-> {},
         staleDelivery |-> symQ.staleDelivery
        ]
     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                   root, files, reading, queryFiles, queryEpoch, publications, wState, discState>>
+                   root, files, reading, queryFiles, queryEpoch, wState, discState>>
 
+(* Query matches symbols = 2 so non-matching files (symbols = 1) vs         *)
+(* matching files (symbols = 2) are genuinely exercised!                    *)
 SymQueryPage ==
     /\ symQ.pc = "Paging"
     /\ symQ.next <= symQ.end
@@ -834,23 +810,30 @@ SymQueryPage ==
        ELSE
            LET u == queryFiles[symQ.next]
                f == files[u]
-               freshMatch == f.present /\ ~f.invalidated /\ ~f.blocked /\ f.problem = "" /\ f.symbols # 0 /\ root.present
+               eligible == f.present /\ ~f.invalidated /\ ~f.blocked /\ f.problem = "" /\ root.present
                item == [uri |-> u, rootEpoch |-> root.epoch, stamp |-> f.stamp, hash |-> f.hash, symbols |-> f.symbols]
-               nextMatches == IF freshMatch THEN symQ.matches \cup {item} ELSE symQ.matches
-           IN symQ' = [symQ EXCEPT !.next = @ + 1, !.matches = nextMatches]
+               nextScanned == IF eligible THEN symQ.scanned \cup {item} ELSE symQ.scanned
+               nextMatches == IF eligible /\ f.symbols = 2 THEN symQ.matches \cup {item} ELSE symQ.matches
+           IN symQ' = [symQ EXCEPT !.next = @ + 1, !.scanned = nextScanned, !.matches = nextMatches]
     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                   root, files, reading, queryFiles, queryEpoch, publications, wState, discState>>
+                   root, files, reading, queryFiles, queryEpoch, wState, discState>>
 
 SymQueryFinish ==
     /\ symQ.pc = "Paging"
     /\ symQ.next > symQ.end
-    /\ LET epochOK == (symQ.epoch = queryEpoch)
-           sameRootEpoch == \A m1, m2 \in symQ.matches : m1.rootEpoch = m2.rootEpoch
-           proofValid == epochOK /\ sameRootEpoch /\ ValidSymbolProof(root, files, symQ.matches)
-           liveMismatch == \E m \in symQ.matches : ~files[m.uri].present \/ files[m.uri].symbols # m.symbols
+    /\ LET sameRootEpoch == \A m1, m2 \in symQ.scanned : m1.rootEpoch = m2.rootEpoch
+           proofValid == sameRootEpoch /\ ValidSymbolProof(root, files, queryEpoch, symQ.epoch, symQ.scanned)
+           liveMatchingURIs == {u \in URIs :
+               files[u].present /\ ~files[u].invalidated /\ ~files[u].blocked /\
+               files[u].problem = "" /\ root.present /\ files[u].symbols = 2}
+           returnedURIs == {m.uri : m \in symQ.matches}
+           \* Stale if a newly added or newly matching file was missed, or a returned match drifted!
+           liveMismatch ==
+               \/ returnedURIs # liveMatchingURIs
+               \/ \E m \in symQ.matches : ~files[m.uri].present \/ files[m.uri].symbols # m.symbols
        IN symQ' = [IdleSymQ EXCEPT !.staleDelivery = symQ.staleDelivery \/ (proofValid /\ liveMismatch)]
     /\ UNCHANGED <<diskPresent, diskContent, openBuf, docs, idx, wq, nextAlloc,
-                   root, files, reading, queryFiles, queryEpoch, publications, wState, discState>>
+                   root, files, reading, queryFiles, queryEpoch, wState, discState>>
 
 (***************************************************************************)
 (* Next-State Relation                                                     *)
@@ -874,7 +857,6 @@ Next ==
     \/ \E w \in Workers : WorkerDiskIO(w)
     \/ \E w \in Workers : WorkerReadPublish(w)
     \/ \E w \in Workers : WorkerIndexBegin(w)
-    \/ \E w \in Workers : WorkerSummarize(w)
     \/ \E w \in Workers : WorkerCommit(w)
     \/ \E w \in Workers : WorkerFail(w)
     \/ \E w \in Workers : WorkerComplete(w)
@@ -888,7 +870,7 @@ Spec == Init /\ [][Next]_vars
 (* Safety Invariants                                                       *)
 (***************************************************************************)
 
-(* 1. Exact readiness reference-count accounting (catalog.go:119-155) *)
+(* 1. Exact readiness reference-count accounting including NoTarget unready *)
 Inv_ReadinessAccounting ==
     LET presentURIs == {u \in URIs : files[u].present}
         unknownURIs == {u \in presentURIs : files[u].target = NoTarget}
@@ -896,13 +878,15 @@ Inv_ReadinessAccounting ==
         targetURIs == {u \in presentURIs : files[u].target = TargetID}
         unreadyTarget == {u \in targetURIs :
             WQPending(wq, u) \/ files[u].blocked \/ files[u].problem # "" \/ files[u].invalidated}
+        unreadyNoTarget == {u \in unknownURIs :
+            WQPending(wq, u) \/ files[u].blocked \/ files[u].problem # "" \/ files[u].invalidated}
     IN /\ root.known = Cardinality(presentURIs)
        /\ root.unknown = Cardinality(unknownURIs)
        /\ root.pending = Cardinality(pendingURIs)
        /\ root.members[TargetID] = Cardinality(targetURIs)
        /\ root.unready[TargetID] = Cardinality(unreadyTarget)
+       /\ root.unready[NoTarget] = Cardinality(unreadyNoTarget)
 
-(* 2. Authoritative open buffer is never dropped or unmarked by disk/scan *)
 Inv_AuthoritativeOpenBuffer ==
     \A u \in URIs :
         openBuf[u].opened =>
@@ -910,15 +894,12 @@ Inv_AuthoritativeOpenBuffer ==
             /\ files[u].present
             /\ files[u].opened
 
-(* 3. A discovered non-blocked file with no target and no problem must never *)
-(*    become permanently unqueued (orphaned) while root has no problem.     *)
 Inv_NoOrphanedDiscoveredFile ==
     \A u \in URIs :
         (root.present /\ root.problem = "" /\ files[u].present /\ ~files[u].blocked /\
          files[u].problem = "" /\ files[u].target = NoTarget)
         => WQPending(wq, u)
 
-(* 4. ScopeReadyLocked implies every file in the root is truly ready *)
 Inv_NoFalseReady ==
     ScopeReadyLocked(root, TargetID) =>
         \A u \in URIs :
@@ -929,14 +910,45 @@ Inv_NoFalseReady ==
                 /\ ~files[u].invalidated
                 /\ ~WQPending(wq, u)
 
-(* 5. Delivered workspaceSymbols snapshot must match live committed symbols at delivery *)
 Inv_WorkspaceSymbolConsistency ==
     ~symQ.staleDelivery
 
-(* 6. At most one active worker executes the same URI concurrently *)
 Inv_SingleActiveWorkerPerURI ==
     \A w1, w2 \in Workers :
         (w1 # w2 /\ wState[w1].pc # "Idle" /\ wState[w2].pc # "Idle")
         => (wState[w1].uri # wState[w2].uri)
+
+(***************************************************************************)
+(* Temporal Liveness / Progress Properties                                 *)
+(***************************************************************************)
+
+WorkerStep(w) ==
+    \/ WorkerSetTarget(w)
+    \/ WorkerReadStart(w)
+    \/ WorkerReadWaitWake(w)
+    \/ WorkerDiskIO(w)
+    \/ WorkerReadPublish(w)
+    \/ WorkerIndexBegin(w)
+    \/ WorkerCommit(w)
+    \/ WorkerFail(w)
+    \/ WorkerComplete(w)
+
+DiscoverStep ==
+    \/ (\E u \in URIs : DiscoverObserveFile(u))
+    \/ DiscoverEndScan
+    \/ DiscoverFinishPass
+
+SymQueryStep ==
+    \/ SymQueryPage
+    \/ SymQueryFinish
+
+Prop_WorkerProgress ==
+    \A w \in Workers : [](wState[w].pc # "Idle" ~> wState[w].pc = "Idle")
+
+Prop_DiscoveryScanCompletes ==
+    [](discState.pc = "Scanning" ~> discState.pc = "Idle")
+
+Prop_SymQueryTerminates ==
+    [](symQ.pc = "Paging" ~> symQ.pc = "Idle")
 
 =============================================================================

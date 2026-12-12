@@ -271,6 +271,35 @@ func (o *customRenderOutput) write(name string, data []byte) error {
 	return o.check()
 }
 
+func (o *customRenderOutput) readVerified(name string, expected [32]byte, expectedLen int) ([]byte, error) {
+	if err := o.check(); err != nil {
+		return nil, err
+	}
+	f, err := o.root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != int64(expectedLen) {
+		return nil, fmt.Errorf("rendered output file changed or is not regular: %s", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(expectedLen)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != expectedLen || sha256.Sum256(data) != expected {
+		return nil, fmt.Errorf("rendered output file content changed before check: %s", name)
+	}
+	if err := o.check(); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
 func renderResolved(ctx context.Context, req workspace.RenderRequest, helm, output string, outW, errW io.Writer) (int, string, error) {
 	var rawOut, rawErr []byte
 	var rawExit int
@@ -389,6 +418,9 @@ func renderResolved(ctx context.Context, req workspace.RenderRequest, helm, outp
 		}
 		store = s
 		output, writeFn, verifyOut = store.Directory, store.Write, store.Seal
+		if err := renderOutputOutsideChart(req.ChartRealPath, store.Directory); err != nil {
+			return fail(err, false)
+		}
 	} else {
 		if err := os.MkdirAll(output, 0o755); err != nil {
 			return fail(err, false)
@@ -399,9 +431,12 @@ func renderResolved(ctx context.Context, req workspace.RenderRequest, helm, outp
 		}
 		custom = c
 		writeFn, verifyOut = custom.write, custom.check
-	}
-	if err := renderOutputOutsideChart(req.ChartRealPath, output); err != nil {
-		return fail(err, false)
+		if err := renderOutputOutsideChart(req.ChartRealPath, custom.real); err != nil {
+			return fail(err, false)
+		}
+		if err := custom.check(); err != nil {
+			return fail(err, false)
+		}
 	}
 
 	command := req.Arguments()
@@ -464,14 +499,23 @@ func renderResolved(ctx context.Context, req workspace.RenderRequest, helm, outp
 	if err := writeFn("rendered.yaml", stdout); err != nil {
 		return fail(err, true)
 	}
-	if custom != nil {
-		if err := custom.check(); err != nil {
-			return fail(err, true)
+	var verifiedRendered []byte
+	if store != nil {
+		var rErr error
+		verifiedRendered, rErr = store.Read("rendered.yaml")
+		if rErr != nil {
+			return fail(rErr, true)
+		}
+	} else {
+		var rErr error
+		verifiedRendered, rErr = custom.readVerified("rendered.yaml", sum, len(stdout))
+		if rErr != nil {
+			return fail(rErr, true)
 		}
 	}
 
 	var checked bytes.Buffer
-	code := RunContext(ctx, []string{"check", "--root", output, "--target-version", req.TargetVersion, "--format", "json"}, &checked, errW)
+	code := checkRenderedDocument(ctx, output, generated, req.TargetVersion, verifiedRendered, &checked, errW)
 	report.CheckExitCode = code
 	if !req.InputsEqual(ctx, helm, inputs, realPaths) {
 		report.InputsUnchanged = false

@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -69,20 +71,70 @@ func (s *session) requestCurrent(q queuedRequest) bool {
 		}))
 }
 
+func diskFileUnchanged(path string, dp diskFileProof) bool {
+	if !dp.exists {
+		cur, err := os.Lstat(path)
+		if !dp.unreadable {
+			return os.IsNotExist(err)
+		}
+		if err != nil {
+			return false
+		}
+		if !cur.Mode().IsRegular() {
+			return true
+		}
+		_, rErr := workspace.ReadText(context.Background(), path)
+		return rErr != nil
+	}
+	cur, err := os.Lstat(path)
+	if err != nil || !cur.Mode().IsRegular() || cur.Size() != dp.size {
+		return false
+	}
+	if dp.info != nil && (!os.SameFile(cur, dp.info) || !cur.ModTime().Equal(dp.info.ModTime())) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(cur, opened) || opened.Size() != dp.size {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, dp.size+1))
+	if err != nil || n != dp.size {
+		return false
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	if sum != dp.hash {
+		return false
+	}
+	after, err := os.Lstat(path)
+	return err == nil && after.Mode().IsRegular() && os.SameFile(opened, after)
+}
+
 func (s *session) proofsValid(proofs []catalogProof) bool {
 	if !s.catalog.valid(proofs) {
 		return false
 	}
 	for _, proof := range proofs {
-		for uri, rev := range proof.buffers {
+		for uri, dep := range proof.buffers {
 			b, opened := s.buffers[string(uri)]
-			if rev == 0 {
+			if !dep.opened {
 				if opened {
 					return false
 				}
 				continue
 			}
-			if !opened || b.unavailable != "" || b.snapshot.Revision() != rev {
+			if !opened || (b.unavailable != "") != dep.unavailable || b.version != dep.version || b.snapshot.Revision() != dep.revision {
+				return false
+			}
+		}
+		for path, dp := range proof.diskFiles {
+			if !diskFileUnchanged(path, dp) {
 				return false
 			}
 		}
@@ -133,6 +185,9 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 	if err := lifecycle.Start(context.Background()); err != nil {
 		fmt.Fprintln(log, "LSP lifecycle:", err)
 		return 2
+	}
+	if opts.traceHook != nil && opts.traceHook.onStart != nil {
+		opts.traceHook.onStart(cat)
 	}
 	defer func() {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -191,6 +246,27 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 		}
 	}()
 
+	emitTrace := func(ev schedulerTraceEvent) {
+		if opts.traceHook != nil && opts.traceHook.onEvent != nil {
+			opts.traceHook.onEvent(ev)
+		}
+	}
+	parseWireOutcome := func(raw []byte) (string, int) {
+		idx := bytes.Index(raw, []byte("\r\n\r\n"))
+		if idx < 0 {
+			return "result", 0
+		}
+		var env struct {
+			Error *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw[idx+4:], &env); err == nil && env.Error != nil {
+			return "error", env.Error.Code
+		}
+		return "result", 0
+	}
+
 	cancelQueued := func(q queuedRequest, code int, reason, out string) {
 		if out == "cancelled" {
 			q.trace.Cancel()
@@ -210,6 +286,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			}
 			l.active.trace.Reply(out)
 			l.canceled = true
+			l.cancelCode = code
 		}
 	}
 	abort := func(code int, reason string, all bool) {
@@ -258,6 +335,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			laneID = laneFor(req.message.Method)
 			lanes[laneID].running = true
 			lanes[laneID].canceled = false
+			lanes[laneID].cancelCode = 0
 			lanes[laneID].cancel = cancel
 			lanes[laneID].active = req
 		}
@@ -287,6 +365,22 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			if req != nil {
 				st.method, st.focus = req.message.Method, req.input.uri
 				_, _, err = st.handle(req.message)
+				if opts.traceHook != nil {
+					kind, code := parseWireOutcome(output.Bytes())
+					emitTrace(schedulerTraceEvent{
+						Op:     "execute",
+						Method: req.message.Method,
+						ID:     string(req.message.ID),
+						URI:    req.input.uri,
+						Lane:   laneID,
+						Failed: kind == "error",
+						Kind:   kind,
+						Code:   code,
+					})
+					if opts.traceHook.beforeWorkerFinish != nil {
+						opts.traceHook.beforeWorkerFinish(req.message.Method, string(req.message.ID))
+					}
+				}
 			} else {
 				var owned []string
 				for _, uri := range uris {
@@ -360,8 +454,26 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 					l.queue = l.queue[1:]
 					if !s.requestCurrent(q) {
 						cancelQueued(q, -32801, "input changed before request execution", "stale")
+						emitTrace(schedulerTraceEvent{
+							Op:       "dispatch",
+							Method:   q.message.Method,
+							ID:       string(q.message.ID),
+							URI:      q.input.uri,
+							Lane:     i,
+							Launched: false,
+							Kind:     "error",
+							Code:     -32801,
+						})
 					} else {
 						launch(&q, nil)
+						emitTrace(schedulerTraceEvent{
+							Op:       "dispatch",
+							Method:   q.message.Method,
+							ID:       string(q.message.ID),
+							URI:      q.input.uri,
+							Lane:     i,
+							Launched: true,
+						})
 						break
 					}
 				}
@@ -395,6 +507,15 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 						l := &lanes[i]
 						if l.active != nil && bytes.Equal(l.active.message.ID, p.ID) && !l.canceled {
 							cancelActive(l, -32800, "request cancelled")
+							emitTrace(schedulerTraceEvent{
+								Op:     "cancel",
+								Method: l.active.message.Method,
+								ID:     string(l.active.message.ID),
+								URI:    l.active.input.uri,
+								Lane:   i,
+								Kind:   "error",
+								Code:   -32800,
+							})
 						}
 						l.queue = slices.DeleteFunc(l.queue, func(q queuedRequest) bool {
 							match := bytes.Equal(q.message.ID, p.ID)
@@ -415,9 +536,29 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 					if s.shutdown {
 						code, reason = -32600, "server is shutting down"
 					}
-					cancelQueued(queuedRequest{message: m, trace: s.tracer.Begin("request", m.Method, m.ID)}, code, reason, "refused")
+					q := s.queueRequest(m)
+					cancelQueued(q, code, reason, "refused")
+					emitTrace(schedulerTraceEvent{
+						Op:       "enqueue",
+						Method:   m.Method,
+						ID:       string(m.ID),
+						URI:      q.input.uri,
+						Lane:     laneFor(m.Method),
+						Accepted: false,
+						Kind:     "error",
+						Code:     code,
+					})
 				} else {
-					l.queue = append(l.queue, s.queueRequest(m))
+					q := s.queueRequest(m)
+					l.queue = append(l.queue, q)
+					emitTrace(schedulerTraceEvent{
+						Op:       "enqueue",
+						Method:   m.Method,
+						ID:       string(m.ID),
+						URI:      q.input.uri,
+						Lane:     laneFor(m.Method),
+						Accepted: true,
+					})
 				}
 				continue
 			case m.Method == "shutdown":
@@ -453,6 +594,74 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				clear(cleared)
 				abort(-32801, "input changed during request", false)
 				due = time.Now().Add(120 * time.Millisecond)
+			}
+			if opts.traceHook != nil {
+				switch m.Method {
+				case "textDocument/didOpen":
+					if p, ok := unmarshal[docParams](m.Params); ok {
+						b := s.buffers[p.TextDocument.URI]
+						emitTrace(schedulerTraceEvent{
+							Op:          "open",
+							Method:      m.Method,
+							URI:         p.TextDocument.URI,
+							Epoch:       s.epoch,
+							Version:     b.version,
+							Unavailable: b.unavailable != "",
+							OverBudget:  b.unavailable != "",
+						})
+					}
+				case "textDocument/didChange":
+					if p, ok := unmarshal[struct {
+						TextDocument struct {
+							URI     string `json:"uri"`
+							Version int32  `json:"version"`
+						} `json:"textDocument"`
+						ContentChanges []struct {
+							Range any    `json:"range"`
+							Text  string `json:"text"`
+						} `json:"contentChanges"`
+					}](m.Params); ok {
+						b := s.buffers[p.TextDocument.URI]
+						if len(p.ContentChanges) == 0 {
+							emitTrace(schedulerTraceEvent{
+								Op:          "emptyChange",
+								Method:      m.Method,
+								URI:         p.TextDocument.URI,
+								Epoch:       s.epoch,
+								Version:     b.version,
+								Unavailable: b.unavailable != "",
+								EmptyChange: true,
+							})
+						} else {
+							whole := len(p.ContentChanges) == 1 && p.ContentChanges[0].Range == nil
+							emitTrace(schedulerTraceEvent{
+								Op:          "change",
+								Method:      m.Method,
+								URI:         p.TextDocument.URI,
+								Epoch:       s.epoch,
+								Version:     b.version,
+								Unavailable: b.unavailable != "",
+								WholeChange: whole,
+								OverBudget:  b.unavailable != "" && whole,
+							})
+						}
+					}
+				case "textDocument/didClose":
+					if p, ok := unmarshal[docParams](m.Params); ok {
+						emitTrace(schedulerTraceEvent{
+							Op:     "close",
+							Method: m.Method,
+							URI:    p.TextDocument.URI,
+							Epoch:  s.epoch,
+						})
+					}
+				case "shutdown":
+					emitTrace(schedulerTraceEvent{
+						Op:     "shutdown",
+						Method: m.Method,
+						Epoch:  s.epoch,
+					})
+				}
 			}
 		case res := <-finished:
 			if len(res.log) > 0 {
@@ -503,14 +712,23 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				valid = editErr == nil && s.proofsValid(res.proofs)
 			}
 			outcome := "discarded"
+			var finishKind string
+			var finishCode int
+			finishDelivered := false
+			finishAborted := lane != nil && lane.canceled
+			if finishAborted {
+				finishKind, finishCode = "error", lane.cancelCode
+			}
 			if cur && valid && !res.canceled && (lane == nil || !lane.canceled) {
 				outcome = "delivered"
+				finishDelivered = true
 				if res.err != nil {
 					fmt.Fprintln(log, "LSP worker:", res.err)
 					logger.Error("LSP worker error", "error", res.err)
 					return 2
 				}
 				if !res.background {
+					finishKind, finishCode = parseWireOutcome(res.output)
 					if _, err := out.Write(res.output); err != nil {
 						return 2
 					}
@@ -526,8 +744,10 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				stale := !cur || !valid
 				if stale {
 					outcome = "stale"
+					finishKind, finishCode = "error", -32801
 				} else {
 					outcome = "cancelled"
+					finishKind, finishCode = "error", -32800
 				}
 				if editErr != nil {
 					_ = s.failureError(lane.active.message.ID, -32801, lane.active.message.Method, editErr)
@@ -537,6 +757,20 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 					_ = s.failure(lane.active.message.ID, -32800, "request timed out or cancelled")
 				}
 				res.trace.Reply(outcome)
+			}
+			if lane != nil && opts.traceHook != nil {
+				emitTrace(schedulerTraceEvent{
+					Op:                  "finish",
+					Method:              lane.active.message.Method,
+					ID:                  string(lane.active.message.ID),
+					URI:                 lane.active.input.uri,
+					Lane:                res.lane,
+					Epoch:               s.epoch,
+					Delivered:           finishDelivered,
+					AbortedBeforeFinish: finishAborted,
+					Kind:                finishKind,
+					Code:                finishCode,
+				})
 			}
 			if res.background && cur && res.canceled {
 				for uri := range s.pending {

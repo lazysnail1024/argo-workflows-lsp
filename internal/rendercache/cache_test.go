@@ -1,6 +1,7 @@
 package rendercache
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -141,4 +142,166 @@ func TestStoreRefusesUnownedFileAndTampering(t *testing.T) {
 	if err := Remove(t.TempDir()); err == nil {
 		t.Fatalf("expected Remove to reject directory outside default cache")
 	}
+}
+
+func TestAuditBug7RenderCacheCrashOrphansRecoverable(t *testing.T) {
+	t.Run("orphan verified manifest temp file cleaned up while unowned temp file preserved", func(t *testing.T) {
+		setTempCacheEnv(t)
+		store, err := Create()
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		dir := store.Directory
+		if err := store.Write("rendered.yaml", []byte("kind: Workflow\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := store.Seal(); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Simulate crash leaving behind a verified manifest temp file from atomic marker update.
+		markerBytes, err := os.ReadFile(filepath.Join(dir, MarkerName))
+		if err != nil {
+			t.Fatalf("read marker: %v", err)
+		}
+		orphanTemp := filepath.Join(dir, ".write-0123456789abcdef0123456789abcdef")
+		if err := os.WriteFile(orphanTemp, markerBytes, 0o600); err != nil {
+			t.Fatalf("write orphan temp: %v", err)
+		}
+		if err := Remove(dir); err != nil {
+			t.Fatalf("Remove refused directory with verified orphan manifest temp file: %v", err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected dir removed, stat err=%v", err)
+		}
+
+		// Contrast: unowned user file named .write-<32hex> with arbitrary content MUST still be refused and preserved.
+		store2, err := Create()
+		if err != nil {
+			t.Fatalf("Create2: %v", err)
+		}
+		dir2 := store2.Directory
+		if err := store2.Write("rendered.yaml", []byte("kind: Workflow\n")); err != nil {
+			t.Fatalf("Write2: %v", err)
+		}
+		if err := store2.Seal(); err != nil {
+			t.Fatalf("Seal2: %v", err)
+		}
+		if err := store2.Close(); err != nil {
+			t.Fatalf("Close2: %v", err)
+		}
+		fakeTemp := filepath.Join(dir2, ".write-fedcba9876543210fedcba9876543210")
+		if err := os.WriteFile(fakeTemp, []byte("precious user file"), 0o600); err != nil {
+			t.Fatalf("write fake temp: %v", err)
+		}
+		if err := Remove(dir2); err == nil {
+			t.Fatalf("expected Remove to refuse unowned .write-* file")
+		}
+		if data, err := os.ReadFile(fakeTemp); err != nil || string(data) != "precious user file" {
+			t.Fatalf("unowned .write-* file was not preserved: data=%q err=%v", string(data), err)
+		}
+	})
+
+	t.Run("partial delete crash after removing one artifact is recoverable", func(t *testing.T) {
+		setTempCacheEnv(t)
+		store, err := Create()
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		dir := store.Directory
+		if err := store.Write("helm.stdout", []byte("a\n")); err != nil {
+			t.Fatalf("Write1: %v", err)
+		}
+		if err := store.Write("rendered.yaml", []byte("kind: Workflow\n")); err != nil {
+			t.Fatalf("Write2: %v", err)
+		}
+		if err := store.Seal(); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Simulate Remove crashing after deleting the last file + marker (empty owned chart-<nonce> dir).
+		if err := os.Remove(filepath.Join(dir, "helm.stdout")); err != nil {
+			t.Fatalf("remove helm.stdout: %v", err)
+		}
+		if err := os.Remove(filepath.Join(dir, "rendered.yaml")); err != nil {
+			t.Fatalf("remove rendered.yaml: %v", err)
+		}
+		if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil {
+			t.Fatalf("remove marker: %v", err)
+		}
+		if err := Remove(dir); err != nil {
+			t.Fatalf("Remove refused empty crashed chart-<nonce> directory: %v", err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected empty crashed dir removed, stat err=%v", err)
+		}
+	})
+
+	t.Run("mid-delete crash with deleting=true manifest recovers remaining intact files and rejects tamper", func(t *testing.T) {
+		setTempCacheEnv(t)
+		store, err := Create()
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		dir := store.Directory
+		if err := store.Write("helm.stdout", []byte("a\n")); err != nil {
+			t.Fatalf("Write1: %v", err)
+		}
+		if err := store.Write("rendered.yaml", []byte("kind: Workflow\n")); err != nil {
+			t.Fatalf("Write2: %v", err)
+		}
+		if err := store.Seal(); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Simulate Remove crashing right after setting deleting=true and unlinking helm.stdout.
+		markerPath := filepath.Join(dir, MarkerName)
+		raw, err := os.ReadFile(markerPath)
+		if err != nil {
+			t.Fatalf("read marker: %v", err)
+		}
+		var m manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal marker: %v", err)
+		}
+		m.Deleting = true
+		updated, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal marker: %v", err)
+		}
+		if err := os.WriteFile(markerPath, append(updated, '\n'), 0o600); err != nil {
+			t.Fatalf("write deleting marker: %v", err)
+		}
+		if err := os.Remove(filepath.Join(dir, "helm.stdout")); err != nil {
+			t.Fatalf("remove helm.stdout: %v", err)
+		}
+
+		// If remaining artifact was tampered, Remove MUST still refuse.
+		if err := os.WriteFile(filepath.Join(dir, "rendered.yaml"), []byte("tampered\n"), 0o600); err != nil {
+			t.Fatalf("tamper remaining: %v", err)
+		}
+		if err := Remove(dir); err == nil {
+			t.Fatalf("expected Remove to refuse tampered remaining artifact during deleting recovery")
+		}
+
+		// Restore intact remaining artifact -> Remove MUST complete cleanup cleanly.
+		if err := os.WriteFile(filepath.Join(dir, "rendered.yaml"), []byte("kind: Workflow\n"), 0o600); err != nil {
+			t.Fatalf("restore remaining: %v", err)
+		}
+		if err := Remove(dir); err != nil {
+			t.Fatalf("Remove failed to recover mid-delete crash: %v", err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected mid-delete dir removed, stat err=%v", err)
+		}
+	})
 }

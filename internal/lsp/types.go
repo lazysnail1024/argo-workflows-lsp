@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"path/filepath"
 	"slices"
@@ -47,6 +48,56 @@ type (
 		InProcess       bool
 		Logger          *slog.Logger
 		SlowOpThreshold time.Duration
+		traceHook       *schedulerTraceHook
+	}
+	schedulerTraceEvent struct {
+		Op                  string
+		Method              string
+		ID                  string
+		URI                 string
+		Lane                int
+		Epoch               uint64
+		Version             int32
+		Unavailable         bool
+		Accepted            bool
+		Launched            bool
+		Delivered           bool
+		AbortedBeforeFinish bool
+		Failed              bool
+		Kind                string
+		Code                int
+		EmptyChange         bool
+		WholeChange         bool
+		OverBudget          bool
+	}
+	schedulerTraceHook struct {
+		onStart            func(*catalog)
+		onEvent            func(schedulerTraceEvent)
+		beforeWorkerFinish func(method, id string)
+	}
+	catalogTraceEvent struct {
+		Op              string
+		URI             source.URI
+		Worker          string
+		Known           int
+		Unknown         int
+		Pending         int
+		Members         int
+		UnreadyTarget   int
+		UnreadyNoTarget int
+		ScopeReady      bool
+		QueryFilesLen   int
+		End             int
+		OK              bool
+		MatchURIs       []string
+	}
+	catalogTraceHook struct {
+		onEvent        func(catalogTraceEvent)
+		targetID       string
+		symPageSize    int
+		afterSymPage   func(next int)
+		beforeComplete func(job shared.WorkTicket)
+		workerName     func(job shared.WorkTicket) string
 	}
 	message struct {
 		JSONRPC, Method           string
@@ -79,6 +130,7 @@ type (
 		cancel            context.CancelFunc
 		active            *queuedRequest
 		running, canceled bool
+		cancelCode        int
 		queue             []queuedRequest
 	}
 	requestInput struct {
@@ -224,18 +276,35 @@ type (
 		publications             map[string]bool
 		logs                     map[string]string
 		symbolBytes, symbolCount int
+		traceHook                *catalogTraceHook
 	}
 	catalogInput struct {
 		stamp uint64
 		hash  [32]byte
 	}
+	bufferProof struct {
+		opened      bool
+		unavailable bool
+		version     int32
+		revision    source.Revision
+	}
+	diskFileProof struct {
+		exists     bool
+		unreadable bool
+		info       fs.FileInfo
+		size       int64
+		hash       [32]byte
+	}
 	catalogProof struct {
-		root     string
-		epoch    uint64
-		states   map[index.Scope]uint64
-		files    map[source.URI]catalogInput
-		buffers  map[source.URI]source.Revision
-		repaired bool
+		root          string
+		epoch         uint64
+		hasQueryEpoch bool
+		queryEpoch    uint64
+		states        map[index.Scope]uint64
+		files         map[source.URI]catalogInput
+		buffers       map[source.URI]bufferProof
+		diskFiles     map[string]diskFileProof
+		repaired      bool
 	}
 	catalogSnapshot struct {
 		source.Snapshot

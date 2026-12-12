@@ -346,3 +346,341 @@ func TestTLARenameResourceRefusesUnknownNamespaceSameNameWT(t *testing.T) {
 		t.Fatalf("expected RenameResource to succeed with unrelated unknown-NS WorkflowTemplate, got %v", err)
 	}
 }
+
+func TestAuditBug2TemplateDefaultsRenameProtection(t *testing.T) {
+	cases := []struct {
+		name   string
+		td     string
+		target string // substring to rename ("name: worker" or "name: msg")
+		newNm  string
+		want   string // expected refusal code ("UNMODELED_BINDING" or "DYNAMIC_REFERENCE"), "" = allow
+	}{
+		{
+			name: "templateDefaults templateRef",
+			td: `  templateDefaults:
+    templateRef:
+      name: ext-wt
+      template: ext-run
+`,
+			target: "name: worker",
+			newNm:  "worker-v2",
+			want:   "UNMODELED_BINDING",
+		},
+		{
+			name: "templateDefaults container referencing template parameter",
+			td: `  templateDefaults:
+    container:
+      image: alpine
+      args: ["{{=inputs.parameters}}"]
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "UNMODELED_BINDING",
+		},
+		{
+			name: "templateDefaults script",
+			td: `  templateDefaults:
+    script:
+      image: alpine
+      command: [sh]
+      source: "echo {{=inputs.parameters}}"
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "UNMODELED_BINDING",
+		},
+		{
+			name: "templateDefaults retryStrategy expression",
+			td: `  templateDefaults:
+    retryStrategy:
+      expression: "inputs.parameters[x] == '1'"
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "UNMODELED_BINDING",
+		},
+		{
+			name: "templateDefaults data transformation",
+			td: `  templateDefaults:
+    data:
+      transformation:
+        - expression: "inputs.parameters[x]"
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "UNMODELED_BINDING",
+		},
+		{
+			name: "templateDefaults resource manifestFrom",
+			td: `  templateDefaults:
+    resource:
+      action: create
+      manifestFrom:
+        artifact:
+          from: "{{=inputs.artifacts}}"
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "UNMODELED_BINDING",
+		},
+		{
+			name: "templateDefaults metadata dynamic inputs reference blocks param rename",
+			td: `  templateDefaults:
+    metadata:
+      annotations:
+        dyn: "{{=inputs.parameters}}"
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "DYNAMIC_REFERENCE",
+		},
+		{
+			name: "benign templateDefaults activeDeadlineSeconds allows param rename",
+			td: `  templateDefaults:
+    activeDeadlineSeconds: 60
+`,
+			target: "name: msg",
+			newNm:  "msg_v2",
+			want:   "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			y := "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: td-audit\nspec:\n  entrypoint: main\n" +
+				tc.td +
+				"  templates:\n    - name: main\n      inputs:\n        parameters:\n          - name: msg\n            value: hi\n      container:\n        image: alpine\n        args: [\"{{inputs.parameters.msg}}\"]\n    - name: worker\n      container:\n        image: alpine\n"
+			_, doc := safetyDoc(t, y)
+			idx := strings.Index(y, tc.target)
+			if idx < 0 {
+				t.Fatalf("missing target %q", tc.target)
+			}
+			pos, err := doc.Snapshot.Position(idx + len("name: "))
+			if err != nil {
+				t.Fatalf("Position: %v", err)
+			}
+			_, err = RenameLocal(context.Background(), doc.Snapshot, "3.6.0", pos, tc.newNm)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("expected rename to succeed, got %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected RenameLocal to refuse (%s), but it succeeded", tc.want)
+			}
+			ref, ok := err.(*Refusal)
+			if !ok || ref.ReasonCode != tc.want {
+				t.Fatalf("expected refusal %s, got %T %v", tc.want, err, err)
+			}
+		})
+	}
+}
+
+func TestAuditBug3AnchorReusedSequenceElementsProvenance(t *testing.T) {
+	y := `apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: anchor-seq-elem
+spec:
+  entrypoint: main
+  templates:
+    - &shared_tpl
+      name: worker
+      container:
+        image: alpine
+    - *shared_tpl
+    - name: main
+      dag:
+        tasks:
+          - name: t1
+            template: worker
+            dependencies:
+              - &missing_dep nonexistent
+              - *missing_dep
+`
+	_, doc := safetyDoc(t, y)
+	ctx := context.Background()
+
+	// 1. Check forEachElement via WF_DEPENDENCY_MISSING diagnostics: both anchored & aliased
+	// elements of dependencies must be marked "derived", never "exact".
+	res := AnalyzeSchema(ctx, doc.Snapshot, "3.6.0")
+	missingCount := 0
+	for _, d := range res.Diagnostics {
+		if d.Code == "WF_DEPENDENCY_MISSING" {
+			missingCount++
+			if d.PositionKind != "derived" {
+				t.Fatalf("expected WF_DEPENDENCY_MISSING positionKind \"derived\" for reused anchor sequence element, got %q (diag=%+v)", d.PositionKind, d)
+			}
+		}
+	}
+	if missingCount != 2 {
+		t.Fatalf("expected 2 WF_DEPENDENCY_MISSING diagnostics, got %d (%+v)", missingCount, res.Diagnostics)
+	}
+
+	// 2. Check Elements() directly on spec.templates where element 0 is a reused anchor.
+	view, err := parseView(ctx, doc.Snapshot)
+	if err != nil {
+		t.Fatalf("parseView: %v", err)
+	}
+	d0 := view.Documents()[0]
+	projected, err := project(ctx, doc.Snapshot, d0, "3.6.0")
+	if err != nil {
+		t.Fatalf("project: %v", err)
+	}
+	shared := sharedOrigins(ctx, doc.Snapshot, d0, "3.6.0")
+	effRoot := workflowValue{projected, d0.Root(), "exact", true, shared}
+	spec, _ := specOf(effRoot, "Workflow")
+	elems := wm(spec, "templates").Elements()
+	if len(elems) != 3 {
+		t.Fatalf("expected 3 template elements, got %d", len(elems))
+	}
+	if elems[0].origin != "derived" {
+		t.Fatalf("expected anchored template element 0 origin \"derived\", got %q", elems[0].origin)
+	}
+	if elems[1].origin != "derived" {
+		t.Fatalf("expected aliased template element 1 origin \"derived\", got %q", elems[1].origin)
+	}
+	if elems[2].origin != "exact" {
+		t.Fatalf("expected independent template element 2 origin \"exact\", got %q", elems[2].origin)
+	}
+}
+
+func TestAuditBug6DuplicateDAGTasksAndBareExpressionParity(t *testing.T) {
+	t.Run("duplicate DAG task per-occurrence visibility parity", func(t *testing.T) {
+		y := `apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: dup-dag
+spec:
+  entrypoint: main
+  templates:
+    - name: worker
+      outputs:
+        parameters:
+          - name: out
+            valueFrom:
+              path: /tmp/out
+      container:
+        image: alpine
+    - name: consumer
+      inputs:
+        parameters:
+          - name: val
+      container:
+        image: alpine
+    - name: main
+      dag:
+        tasks:
+          - name: a
+            template: worker
+          - name: dup
+            dependencies: [a]
+            template: consumer
+            arguments:
+              parameters:
+                - name: val
+                  value: "{{tasks.a.outputs.parameters.out}}"
+          - name: dup
+            template: consumer
+            arguments:
+              parameters:
+                - name: val
+                  value: "{{tasks.a.outputs.parameters.out}}"
+`
+		_, doc := safetyDoc(t, y)
+		ctx := context.Background()
+
+		// Semantics must report WF_REFERENCE_SCOPE on the second "dup" (which has no dependency on "a"),
+		// and NOT on the first "dup" (which depends on "a").
+		res := AnalyzeSchema(ctx, doc.Snapshot, "3.6.0")
+		scopeLines := []uint32{}
+		for _, d := range res.Diagnostics {
+			if d.Code == "WF_REFERENCE_SCOPE" {
+				scopeLines = append(scopeLines, d.Range.Start.Line)
+			}
+		}
+		firstRef := strings.Index(y, "tasks.a.outputs")
+		secondRef := strings.LastIndex(y, "tasks.a.outputs")
+		pos1, err := doc.Snapshot.Position(firstRef + len("tasks."))
+		if err != nil {
+			t.Fatalf("pos1: %v", err)
+		}
+		pos2, err := doc.Snapshot.Position(secondRef + len("tasks."))
+		if err != nil {
+			t.Fatalf("pos2: %v", err)
+		}
+		if len(scopeLines) != 1 || scopeLines[0] != pos2.Line {
+			t.Fatalf("expected WF_REFERENCE_SCOPE only on second dup line %d, got %v", pos2.Line, scopeLines)
+		}
+
+		// Go-to-definition (backed by collectLocalBindings readOnly=true) MUST match semantics:
+		// resolves "tasks.a" on first dup, refuses/empty on second dup.
+		defs1 := Definitions(ctx, doc.Snapshot, "3.6.0", pos1)
+		if len(defs1) == 0 {
+			t.Fatalf("expected definition for visible tasks.a in first dup")
+		}
+		defs2 := Definitions(ctx, doc.Snapshot, "3.6.0", pos2)
+		if len(defs2) != 0 {
+			t.Fatalf("expected no definition for non-visible tasks.a in second dup (matching semantics), got %+v", defs2)
+		}
+	})
+
+	t.Run("bare expression fields without template tags checked by semantics", func(t *testing.T) {
+		y := `apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: bare-expr
+spec:
+  entrypoint: main
+  templates:
+    - name: worker
+      container:
+        image: alpine
+    - name: notify
+      container:
+        image: alpine
+    - name: main
+      inputs:
+        parameters:
+          - name: ok
+            value: "yes"
+      retryStrategy:
+        expression: inputs.parameters.missing == "yes"
+      dag:
+        tasks:
+          - name: build
+            template: worker
+            hooks:
+              done:
+                expression: tasks.missing.status == "Succeeded"
+                template: notify
+              self:
+                expression: tasks.build.status == "Succeeded"
+                template: notify
+`
+		_, doc := safetyDoc(t, y)
+		res := AnalyzeSchema(context.Background(), doc.Snapshot, "3.6.0")
+		var msgs []string
+		for _, d := range res.Diagnostics {
+			if d.Code == "WF_REFERENCE_SCOPE" {
+				msgs = append(msgs, d.Message)
+			}
+		}
+		hasMissingInput := false
+		hasMissingTask := false
+		for _, m := range msgs {
+			if strings.Contains(m, "inputs.parameters.missing") {
+				hasMissingInput = true
+			}
+			if strings.Contains(m, "tasks.missing") {
+				hasMissingTask = true
+			}
+			if strings.Contains(m, "tasks.build") {
+				t.Fatalf("false positive WF_REFERENCE_SCOPE on valid bare hook self-reference: %s", m)
+			}
+		}
+		if !hasMissingInput || !hasMissingTask {
+			t.Fatalf("expected WF_REFERENCE_SCOPE for bare retryStrategy.expression and hooks.done.expression, got %v", msgs)
+		}
+	})
+}

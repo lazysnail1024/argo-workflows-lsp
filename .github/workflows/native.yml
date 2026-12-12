@@ -54,7 +54,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      CGO_ENABLED: '0'
+      CC: gcc-13
+      CGO_ENABLED: '1'
       GOWORK: 'off'
       GOTOOLCHAIN: local
     steps:
@@ -71,10 +72,10 @@ jobs:
       - name: Download and verify Go module dependencies
         shell: bash
         run: go mod download && go mod verify
-      - name: Install SHA-256 pinned tla2tools.jar
+      - name: Install SHA-256 pinned tla2tools.jar and CommunityModules-deps.jar
         shell: bash
         run: go run -mod=readonly ./tools/devtool install-tla --output artifacts/tools
-      - name: Verify TLA+ AST mappings, SANY specs, and TLC models (fail-closed)
+      - name: Verify TLA+ AST mappings, SANY specs, TLC models, and Go NDJSON traces (fail-closed)
         shell: bash
         run: |
           JAVA_BIN="${JAVA_HOME_21_X64:+${JAVA_HOME_21_X64}/bin/java}"

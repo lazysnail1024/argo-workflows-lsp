@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lazysnail1024/argo-workflows-lsp/compat"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
@@ -50,12 +51,7 @@ func runCheck(parent context.Context, args []string, stdout, stderr io.Writer) i
 
 	started := time.Now()
 	configErrors := []string{}
-	notEvaluated := []string{}
-	diagnostics := []analysis.Diagnostic{}
-	targets := []workspace.Target{}
-	filesAnalyzed, resourcesAnalyzed := 0, 0
 	filter := ""
-	var analysisErr error
 
 	if file != "" {
 		abs, err := filepath.Abs(file)
@@ -73,9 +69,65 @@ func runCheck(parent context.Context, args []string, stdout, stderr io.Writer) i
 	logger := applog.FromContext(ctx)
 	logger.Debug("check started", "root", root, "scope", scope, "target", target)
 
-	if input, err := workspace.LoadContext(ctx, root, scope, target); err != nil {
+	input, loadErr := workspace.LoadContext(ctx, root, scope, target)
+	return checkLoadedWorkspace(ctx, input, loadErr, scope, target, filter, format, warnErr, started, configErrors, stdout, stderr)
+}
+
+func checkRenderedDocument(parent context.Context, outputRoot, generatedPath, targetVersion string, rendered []byte, stdout, stderr io.Writer) int {
+	started := time.Now()
+	ctx, cancel := commandContext(parent, 5*time.Second)
+	defer cancel()
+	ctx = analysis.WithInvocation(ctx)
+
+	emptyCfg := ""
+	header, err := workspace.Describe(ctx, outputRoot, targetVersion, &emptyCfg)
+	if err != nil {
+		return checkLoadedWorkspace(ctx, workspace.Workspace{}, err, "", targetVersion, "", "json", false, started, nil, stdout, stderr)
+	}
+	uri, err := fileuri.FromPath(generatedPath)
+	if err != nil {
+		return checkLoadedWorkspace(ctx, workspace.Workspace{}, err, "", targetVersion, "", "json", false, started, nil, stdout, stderr)
+	}
+	input := header
+	if len(rendered) > 5*1024*1024 {
+		input.NotEvaluated = append(input.NotEvaluated, "rendered.yaml: input exceeds 5 MiB")
+		for _, t := range input.Targets {
+			input.IncompleteScopes[t.ID] = true
+		}
+	} else if !utf8.Valid(rendered) {
+		input.NotEvaluated = append(input.NotEvaluated, "rendered.yaml: source: text is not valid UTF-8")
+		for _, t := range input.Targets {
+			input.IncompleteScopes[t.ID] = true
+		}
+	} else {
+		snap, sErr := source.New(source.URI(uri), 1, string(rendered))
+		if sErr != nil {
+			return checkLoadedWorkspace(ctx, workspace.Workspace{}, sErr, "", targetVersion, "", "json", false, started, nil, stdout, stderr)
+		}
+		doc, dErr := workspace.OpenDocument(header, snap, targetVersion)
+		if dErr != nil {
+			return checkLoadedWorkspace(ctx, workspace.Workspace{}, dErr, "", targetVersion, "", "json", false, started, nil, stdout, stderr)
+		}
+		input.Documents = []workspace.Document{doc}
+		input.Targets = []workspace.Target{doc.Target}
+	}
+	return checkLoadedWorkspace(ctx, input, nil, "", targetVersion, "", "json", false, started, nil, stdout, stderr)
+}
+
+func checkLoadedWorkspace(ctx context.Context, input workspace.Workspace, loadErr error, scope, target, filter, format string, warnErr bool, started time.Time, configErrors []string, stdout, stderr io.Writer) int {
+	logger := applog.FromContext(ctx)
+	if configErrors == nil {
+		configErrors = []string{}
+	}
+	notEvaluated := []string{}
+	diagnostics := []analysis.Diagnostic{}
+	targets := []workspace.Target{}
+	filesAnalyzed, resourcesAnalyzed := 0, 0
+	var analysisErr error
+
+	if loadErr != nil {
 		analysisErr = ctx.Err()
-		configErrors = append(configErrors, err.Error())
+		configErrors = append(configErrors, loadErr.Error())
 	} else {
 		targets = append(targets, input.Targets...)
 		notEvaluated = append(notEvaluated, input.NotEvaluated...)

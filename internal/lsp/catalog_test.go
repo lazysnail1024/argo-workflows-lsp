@@ -455,7 +455,7 @@ func TestSymbolQueryCursorDoesNotRetainRemovedIdentity(t *testing.T) {
 	cursor = symbolCursor{end: len(c.queryFiles), epoch: c.queryEpoch}
 	admitSymbols(c, "file:///new.yaml", "new")
 	_, _, err = c.symbolPage(context.Background(), &cursor, workspaceSymbolWorkLimit)
-	okL(t, err)
+	assertL(t, errors.Is(err, index.ErrQueryChanged), "adding file during pagination must invalidate cursor")
 }
 func TestSymbolQueryCancelsWhileWaitingForCatalogLock(t *testing.T) {
 	c := symbolCatalog()

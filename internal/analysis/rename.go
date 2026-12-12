@@ -142,7 +142,10 @@ func renameText(n yamlview.Node) (string, int, bool) {
 	return "", n.Span().Start + pick(raw == "", 0, 1), value == "" && (raw == "" || raw == `""` || raw == "''")
 }
 func (b *localRenameBindings) block(o int, p string) {
-	eachKey(b.symbols, func(k renameKey) { putIf(b.blocked, k, true, k.owner == o && strings.HasPrefix(k.kind, p)) })
+	eachKey(b.symbols, func(k renameKey) {
+		matchOwner := k.owner == o || (o < 0 && p != "workflow.parameters" && k.owner >= 0)
+		putIf(b.blocked, k, true, matchOwner && strings.HasPrefix(k.kind, p))
+	})
 }
 func (b *localRenameBindings) blockRoot(owner int, root string) {
 	do2(root == "workflow", b.block, -1, "workflow.parameters")
@@ -150,7 +153,10 @@ func (b *localRenameBindings) blockRoot(owner int, root string) {
 	if root == "tasks" || root == "steps" {
 		k := pick(root == "steps", "step", "task")
 		b.block(owner, k)
-		eachMap(b.calls, func(key renameKey, callee int) { do2(key.owner == owner && key.kind == k, b.block, callee, "outputs.") })
+		eachMap(b.calls, func(key renameKey, callee int) {
+			matchOwner := key.owner == owner || owner < 0
+			do2(matchOwner && key.kind == k, b.block, callee, "outputs.")
+		})
 	}
 }
 func (b *localRenameBindings) chain(owner int, ref memberReference, base int, expr bool, visible visSet) {
@@ -428,7 +434,8 @@ func collectLocalBindings(ctx context.Context, s source.Snapshot, version string
 				}
 				closedPath = append(closedPath, seg)
 				isCtrl := renameControlPath(closedPath)
-				if key == "<<" || isCtrl && (key != "templateRef" || func() bool {
+				inTemplateDefaults := len(closedPath) >= 2 && closedPath[len(closedPath)-2] == "templateDefaults"
+				if key == "<<" || isCtrl && (key != "templateRef" || inTemplateDefaults || func() bool {
 					for _, f := range [2]string{"name", "template"} {
 						v, _, ex := exactName(member(m.Value, f))
 						if !ex || strings.Contains(v, "{{") {
@@ -506,21 +513,29 @@ func collectLocalBindings(ctx context.Context, s source.Snapshot, version string
 	for i, t := range templates {
 		all, edges := map[renameKey]bool{}, map[string][]string{}
 		tasks := dagTasks(t)
+		taskRefs := make([][]string, len(tasks))
 		b.taskNames(i, qNode(wm(t, "dag", "target")), false)
-		for _, task := range tasks {
+		for ti, task := range tasks {
 			name := wstr(task, "name")
 			all[renameKey{i, "task", name}] = true
+			var refs []string
 			wm(task, "dependencies").forEachElement(func(dep workflowValue) {
 				b.reference(i, "task", qNode(dep), false)
-				edges[name] = append(edges[name], wStr(dep))
+				if dn := wStr(dep); dn != "" {
+					refs = append(refs, dn)
+				}
 			})
 			if dep := wm(task, "depends"); dep.Kind() != yamlview.Empty {
 				b.taskNames(i, qNode(dep), true)
-				occs, _ := parseDepends(wStr(dep))
-				for _, occ := range occs {
-					edges[name] = append(edges[name], occ.name)
+				if dt := wStr(dep); !strings.Contains(dt, "{{") {
+					if occs, pErr := parseDepends(dt); pErr == nil {
+						for _, occ := range occs {
+							refs = append(refs, occ.name)
+						}
+					}
 				}
 			}
+			taskRefs[ti], edges[name] = refs, append(edges[name], refs...)
 		}
 		scanMembers := func(holder workflowValue, self renameKey, vis visSet, basePath []string) {
 			holder.forEachMember(func(mName string, _ yamlview.Node, _ bool, mVal workflowValue) {
@@ -538,36 +553,28 @@ func collectLocalBindings(ctx context.Context, s source.Snapshot, version string
 		tPathLen := len(pathBuf)
 
 		if len(tasks) > 0 {
-			// Build compact integer IDs and bitsets for DAG task ancestor sets.
+			// Build compact integer IDs and bitsets for DAG task ancestor sets,
+			// matching semantics.go per-occurrence taskRefs[ti] visibility.
 			nameID := make(map[string]int, len(tasks))
-			getID := func(name string) int {
-				if id, ok := nameID[name]; ok {
-					return id
-				}
-				id := len(nameID)
-				nameID[name] = id
-				return id
-			}
-			taskIDs := make([]int, len(tasks))
-			for ti, task := range tasks {
-				taskIDs[ti] = getID(wstr(task, "name"))
-			}
-			for uName, deps := range edges {
-				getID(uName)
-				for _, d := range deps {
-					getID(d)
+			for _, task := range tasks {
+				if nm := wstr(task, "name"); nm != "" {
+					if _, ok := nameID[nm]; !ok {
+						nameID[nm] = len(nameID)
+					}
 				}
 			}
 			numNodes := len(nameID)
 			words := (numNodes + 63) / 64
 			edgeIDs := make([][]int, numNodes)
 			for uName, deps := range edges {
-				if len(deps) == 0 {
+				u, ok := nameID[uName]
+				if !ok || len(deps) == 0 {
 					continue
 				}
-				u := nameID[uName]
 				for _, d := range deps {
-					edgeIDs[u] = append(edgeIDs[u], nameID[d])
+					if v, exists := nameID[d]; exists {
+						edgeIDs[u] = append(edgeIDs[u], v)
+					}
 				}
 			}
 			// Detect cycles & compute ancestor bitsets in O(E * N/64) when acyclic.
@@ -628,9 +635,21 @@ func collectLocalBindings(ctx context.Context, s source.Snapshot, version string
 			}
 			dagData := &dagVisData{owner: i, kind: "task", nameID: nameID}
 			taskBase := append(pathBuf[:tPathLen:tPathLen], "dag", "tasks", "*")
+			taskVisSlab := make([]uint64, len(tasks)*words)
 			for ti, task := range tasks {
-				id := taskIDs[ti]
-				vis := visSet{dag: dagData, bits: ancSlab[id*words : (id+1)*words]}
+				visBits := taskVisSlab[ti*words : (ti+1)*words]
+				for _, dep := range taskRefs[ti] {
+					v, exists := nameID[dep]
+					if !exists {
+						continue
+					}
+					visBits[v/64] |= uint64(1) << uint(v%64)
+					av := ancSlab[v*words : (v+1)*words]
+					for w := range words {
+						visBits[w] |= av[w]
+					}
+				}
+				vis := visSet{dag: dagData, bits: visBits}
 				scanMembers(task, renameKey{i, "task", wstr(task, "name")}, vis, taskBase)
 			}
 		}
@@ -839,7 +858,10 @@ func renameControlPath(p []string) bool {
 	}
 	if len(p) == 2 && p[0] == "templateDefaults" {
 		switch p[1] {
-		case "dag", "steps", "inputs", "outputs", "hooks", "onExit", "inline":
+		case "dag", "steps", "inputs", "outputs", "hooks", "onExit", "inline", "templateRef",
+			"container", "script", "retryStrategy", "data", "resource",
+			"containerSet", "http", "suspend", "plugin",
+			"sidecars", "initContainers", "podSpecPatch", "memoize", "metrics", "archiveLocation":
 			return true
 		}
 	}

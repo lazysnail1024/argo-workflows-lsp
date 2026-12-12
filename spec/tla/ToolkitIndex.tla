@@ -1,9 +1,11 @@
 ---------------------------- MODULE ToolkitIndex ----------------------------
 (***************************************************************************)
-(* Layer 0 contract specification for k8s-crd-toolkit/index                *)
-(* Derived directly from contracts/toolkit-design-8.md (index section).    *)
-(* Pure functional state-transition library used by Layer 1 LSP specs and  *)
-(* standalone contract verification (MC_ToolkitIndex).                     *)
+(* Layer 0 contract specification for k8s-crd-toolkit/index (v0.0.1-alpha.7)*)
+(* Aligned directly with upstream index/index.go:                          *)
+(*   - Begin/Commit/Reuse/Remove tickets, pending hiding, scope migrations *)
+(*   - Files, Symbols, References (uses), and Bytes (strings) limits       *)
+(*   - IndexRemove affected ALWAYS includes removed uri, semanticChanged   *)
+(*     matches (e.data != nil), i.e., e.hasRetained                        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences
 
@@ -21,6 +23,10 @@ NoEntry == [
     retainedFacts |-> NoFacts
 ]
 
+(* Abstract string byte cost of an entry's facts (symbols + refs + deps + scope) *)
+FactsUseCount(f) == Cardinality(f.refs) + Cardinality(f.deps)
+FactsBytes(f) == Cardinality(f.symbols) + Cardinality(f.refs) + Cardinality(f.deps) + 1
+
 (* Construct initial empty Index over finite domains URIs and Scopes. *)
 IndexInit(URIs, Scopes) == [
     gen |-> 0,
@@ -32,19 +38,40 @@ IndexInit(URIs, Scopes) == [
 IndexFileCount(idx) ==
     Cardinality({u \in DOMAIN idx.files : idx.files[u].present})
 
+RECURSIVE SumOver(_, _)
+SumOver(S, fn) ==
+    IF S = {} THEN 0
+    ELSE LET x == CHOOSE y \in S : TRUE
+         IN fn[x] + SumOver(S \ {x}, fn)
+
 IndexSymbolCount(idx) ==
-    LET Count(u) ==
-        IF ~idx.files[u].present THEN 0
-        ELSE IF idx.files[u].fresh THEN Cardinality(idx.files[u].facts.symbols)
-        ELSE IF idx.files[u].hasRetained THEN Cardinality(idx.files[u].retainedFacts.symbols)
-        ELSE 0
-    IN Cardinality(UNION {
-        IF ~idx.files[u].present THEN {}
-        ELSE IF idx.files[u].fresh THEN {<<u, k>> : k \in idx.files[u].facts.symbols}
-        ELSE IF idx.files[u].hasRetained THEN {<<u, k>> : k \in idx.files[u].retainedFacts.symbols}
-        ELSE {}
-        : u \in DOMAIN idx.files
-    })
+    LET perURI == [u \in DOMAIN idx.files |->
+            IF ~idx.files[u].present THEN 0
+            ELSE IF idx.files[u].fresh THEN Cardinality(idx.files[u].facts.symbols)
+            ELSE IF idx.files[u].hasRetained THEN Cardinality(idx.files[u].retainedFacts.symbols)
+            ELSE 0
+        ]
+    IN SumOver(DOMAIN idx.files, perURI)
+
+IndexRefCount(idx) ==
+    LET perURI == [u \in DOMAIN idx.files |->
+            IF ~idx.files[u].present THEN 0
+            ELSE IF idx.files[u].fresh THEN FactsUseCount(idx.files[u].facts)
+            ELSE IF idx.files[u].hasRetained THEN FactsUseCount(idx.files[u].retainedFacts)
+            ELSE 0
+        ]
+    IN SumOver(DOMAIN idx.files, perURI)
+
+IndexByteCount(idx) ==
+    LET perURI == [u \in DOMAIN idx.files |->
+            IF ~idx.files[u].present THEN 0
+            ELSE
+                \* 1 for uri + 1 for current scope + stored facts bytes (if any)
+                2 + (IF idx.files[u].fresh THEN FactsBytes(idx.files[u].facts)
+                     ELSE IF idx.files[u].hasRetained THEN FactsBytes(idx.files[u].retainedFacts)
+                     ELSE 0)
+        ]
+    IN SumOver(DOMAIN idx.files, perURI)
 
 IndexScopeGen(idx, scope) ==
     IF scope \in DOMAIN idx.scopeGen THEN idx.scopeGen[scope] ELSE idx.gen
@@ -68,7 +95,7 @@ IndexDefinitions(idx, scope, key) ==
     ]
 
 (* Dependents intentionally includes old pending retained summaries so target *)
-(* changes can still schedule callers during pending updates.                *)
+(* changes can still schedule callers during pending updates.                 *)
 IndexDependents(idx, scope, key) ==
     [
         uris |-> {
@@ -96,14 +123,15 @@ IndexGetFile(idx, uri) ==
         facts |-> IF e.present /\ e.fresh THEN e.facts ELSE NoFacts
     ]
 
-(* Begin announces a new analysis input before queuing/computing it. *)
-(* Existing fresh locations immediately cease to appear; old summaries *)
-(* remain privately retained for semantic comparison and Dependents.   *)
-IndexBegin(idx, uri, scope, rev, maxFiles) ==
-    LET e == idx.files[uri] IN
-    IF e.present /\ rev < e.rev THEN
-        [ok |-> FALSE, err |-> "ErrRevision", ticket |-> 0, index |-> idx]
-    ELSE IF ~e.present /\ IndexFileCount(idx) >= maxFiles THEN
+(* Begin announces a new analysis input before queuing/computing it.          *)
+(* limits: [files: Nat, symbols: Nat, refs: Nat, bytes: Nat]                  *)
+IndexBegin(idx, uri, scope, rev, limits) ==
+    LET e == idx.files[uri]
+        addBytes == IF e.present THEN 0 ELSE 2
+    IN IF e.present /\ rev < e.rev THEN
+        [ok |-> FALSE, err |-> "ErrStaleTicket", ticket |-> 0, index |-> idx]
+    ELSE IF (~e.present /\ IndexFileCount(idx) >= limits.files) \/
+            (IndexByteCount(idx) + addBytes > limits.bytes) THEN
         [ok |-> FALSE, err |-> "ErrLimit", ticket |-> 0, index |-> idx]
     ELSE
         LET newTicket == idx.nextTicket + 1
@@ -140,14 +168,18 @@ IndexBegin(idx, uri, scope, rev, maxFiles) ==
         IN [ok |-> TRUE, err |-> "", ticket |-> newTicket, index |-> nextIdx]
 
 (* Commit atomically publishes complete facts for the matching active ticket. *)
-IndexCommit(idx, uri, ticket, facts, maxSymbols) ==
+IndexCommit(idx, uri, ticket, facts, limits) ==
     LET e == idx.files[uri] IN
     IF ticket = 0 \/ ~e.present \/ e.ticket # ticket THEN
         [ok |-> FALSE, err |-> "ErrStaleTicket", change |-> [gen |-> idx.gen, semanticChanged |-> FALSE, affected |-> {}], index |-> idx]
     ELSE
         LET prevSymCount == IF e.hasRetained THEN Cardinality(e.retainedFacts.symbols) ELSE 0
+            prevRefCount == IF e.hasRetained THEN FactsUseCount(e.retainedFacts) ELSE 0
+            prevBytes == IF e.hasRetained THEN FactsBytes(e.retainedFacts) ELSE 0
             nextSymCount == IndexSymbolCount(idx) - prevSymCount + Cardinality(facts.symbols)
-        IN IF nextSymCount > maxSymbols THEN
+            nextRefCount == IndexRefCount(idx) - prevRefCount + FactsUseCount(facts)
+            nextBytes == IndexByteCount(idx) - prevBytes + FactsBytes(facts)
+        IN IF nextSymCount > limits.symbols \/ nextRefCount > limits.refs \/ nextBytes > limits.bytes THEN
             (* Failed Commit leaves the file pending and the ticket retryable. *)
             [ok |-> FALSE, err |-> "ErrLimit", change |-> [gen |-> idx.gen, semanticChanged |-> FALSE, affected |-> {}], index |-> idx]
         ELSE
@@ -217,6 +249,8 @@ IndexReuse(idx, uri, ticket) ==
         IN [ok |-> TRUE, err |-> "", change |-> [gen |-> newGen, semanticChanged |-> FALSE, affected |-> {uri}], index |-> nextIdx]
 
 (* Remove withdraws all facts and dependencies, releases capacity, and revokes tickets. *)
+(* Exact match to upstream index/index.go:159:                                         *)
+(*   affected, changed := uriSet{e.uri: {}}, e.data != nil                             *)
 IndexRemove(idx, uri) ==
     LET e == idx.files[uri] IN
     IF ~e.present THEN
@@ -230,7 +264,8 @@ IndexRemove(idx, uri) ==
             oldDeps == IF effScope # NoScope
                        THEN UNION {IndexDependents(idx, effScope, k).uris : k \in effSyms}
                        ELSE {}
-            affected == ({uri} \cup oldDeps) \ {uri}
+            affected == {uri} \cup oldDeps
+            hasData == e.fresh \/ e.hasRetained
             touchedScopes == {s \in {e.scope, e.oldScope} : s \in DOMAIN idx.scopeGen}
             newScopeGen == [s \in DOMAIN idx.scopeGen |->
                 IF s \in touchedScopes THEN newGen ELSE idx.scopeGen[s]
@@ -241,6 +276,6 @@ IndexRemove(idx, uri) ==
                 nextTicket |-> idx.nextTicket,
                 files |-> [idx.files EXCEPT ![uri] = NoEntry]
             ]
-        IN [ok |-> TRUE, change |-> [gen |-> newGen, semanticChanged |-> (effSyms # {}), affected |-> affected], index |-> nextIdx]
+        IN [ok |-> TRUE, change |-> [gen |-> newGen, semanticChanged |-> hasData, affected |-> affected], index |-> nextIdx]
 
 =============================================================================
