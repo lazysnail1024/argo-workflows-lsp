@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/analysis"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/fileuri"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
@@ -424,4 +426,150 @@ func TestLSPCompleteDocProjectionFailureAndMultiDocArgMerge(t *testing.T) {
 		}
 	}
 	assertL(t, hasSelf && hasExt, "multi-doc complete Doc 0 arg must return both self and external input, got %+v", locs)
+}
+
+func extractLSPWorkCounters(t *testing.T, logText string) (sourceCalls, recoveryCalls, readFiles, configDecodes int) {
+	t.Helper()
+	var rec struct {
+		Work struct {
+			ParseSourceCalls   int `json:"parseSourceCalls"`
+			ParseRecoveryCalls int `json:"parseRecoveryCalls"`
+			ReadFiles          int `json:"readFiles"`
+			ConfigDecodes      int `json:"configDecodes"`
+		} `json:"work"`
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logText), "\n") {
+		if strings.Contains(line, `"event":"finish"`) {
+			okL(t, json.Unmarshal([]byte(line), &rec))
+			return rec.Work.ParseSourceCalls, rec.Work.ParseRecoveryCalls, rec.Work.ReadFiles, rec.Work.ConfigDecodes
+		}
+	}
+	t.Fatalf("missing worktrace finish summary in %q", logText)
+	return 0, 0, 0, 0
+}
+
+func TestDamagedRecoveryWorktraceHeaderDeferAndBufferPrefilter(t *testing.T) {
+	t.Run("local-jump-defers-helmHeader-even-when-catalog-root-not-ready", func(t *testing.T) {
+		root := t.TempDir()
+		okL(t, os.WriteFile(filepath.Join(root, ".argo-workflows-ls.yaml"), []byte("schemaVersion: 1\ntargetVersion: \"3.6.0\"\ndefaultNamespace: argo\n"), 0o600))
+		wf := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: local-only",
+			"spec:",
+			"  entrypoint: worker",
+			"  templates:",
+			"    - name: worker",
+			"      container:",
+			"        image: alpine",
+			"        workingDir",
+			"",
+		}, "\n")
+		wfPath := filepath.Join(root, "wf.yaml")
+		wfURI := lmust(fileuri.FromPath(wfPath))
+		c := lmust(newCatalog())
+		t.Cleanup(func() { okL(t, c.Close(context.Background())) })
+		// Intentionally do NOT register root in c.roots so s.helmHeader would have to hit disk.
+		snap := lmust(c.documents.Open(source.URI(wfURI), wf))
+		s := session{
+			roots:   []string{root},
+			buffers: map[string]buffer{wfURI: {snapshot: snap, version: 1}},
+			catalog: c,
+		}
+		doc := workspace.Document{
+			Target:   workspace.Target{ID: "default", Version: "3.6.0"},
+			Snapshot: snap,
+		}
+
+		var traceBuf bytes.Buffer
+		tracer, closeTrace := worktrace.NewEnabled(&traceBuf)
+		span := tracer.Begin("request", "textDocument/definition", json.RawMessage("1"))
+		span.Start()
+		ctx := analysis.WithInvocation(span.Context(context.Background()))
+		p := helmPosAt(t, wf, "entrypoint: worker", 12)
+		locs, err := s.recoverDefinitions(ctx, doc, toPos(&p), true, true)
+		span.Done()
+		span.Finish("delivered")
+		closeTrace()
+
+		okL(t, err)
+		assertL(t, len(locs) == 1 && locs[0].Range.Start.Line == helmPosAt(t, wf, "- name: worker", 0).Line, "local jump must resolve: %+v", locs)
+		srcCalls, recCalls, readFiles, cfgDecodes := extractLSPWorkCounters(t, traceBuf.String())
+		assertL(t, readFiles == 0 && cfgDecodes == 0, "local jump must defer helmHeader disk I/O, got readFiles=%d cfgDecodes=%d", readFiles, cfgDecodes)
+		assertL(t, srcCalls == 1 && recCalls == 1, "expected 1 source + 1 recovery parse, got src=%d rec=%d", srcCalls, recCalls)
+	})
+
+	t.Run("pending-open-buffers-prefiltered-by-target-resource-name", func(t *testing.T) {
+		c, root, s := newReadyCatalog(t, "schemaVersion: 1\ntargetVersion: \"3.6.0\"\n")
+
+		targetWT := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: WorkflowTemplate",
+			"metadata:",
+			"  name: target-wt",
+			"  namespace: argo",
+			"spec:",
+			"  templates:",
+			"    - name: notify",
+			"      container:",
+			"        image: alpine",
+			"",
+		}, "\n")
+		targetURI := lmust(fileuri.FromPath(filepath.Join(root, "target-wt.yaml")))
+		s.buffers[targetURI] = buffer{snapshot: lmust(c.documents.Open(source.URI(targetURI), targetWT)), version: 1}
+
+		caller := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: caller-wf",
+			"  namespace: argo",
+			"spec:",
+			"  entrypoint: main",
+			"  templates:",
+			"    - name: main",
+			"      steps:",
+			"        - - name: call",
+			"            templateRef:",
+			"              name: target-wt",
+			"              template: notify",
+			"    - name: broken",
+			"      container:",
+			"        image: alpine",
+			"        workingDir",
+			"",
+		}, "\n")
+		callerURI := lmust(fileuri.FromPath(filepath.Join(root, "caller.yaml")))
+		s.buffers[callerURI] = buffer{snapshot: lmust(c.documents.Open(source.URI(callerURI), caller)), version: 1}
+
+		runTraced := func(id string) ([]analysis.Location, int, int) {
+			var traceBuf bytes.Buffer
+			tracer, closeTrace := worktrace.NewEnabled(&traceBuf)
+			span := tracer.Begin("request", "textDocument/definition", json.RawMessage(id))
+			span.Start()
+			ctx := analysis.WithInvocation(span.Context(context.Background()))
+			locs := runDefinition(t, &s, ctx, callerURI, helmPosAt(t, caller, "template: notify", 10))
+			span.Done()
+			span.Finish("delivered")
+			closeTrace()
+			src, rec, _, _ := extractLSPWorkCounters(t, traceBuf.String())
+			return locs, src, rec
+		}
+
+		locs1, src1, rec1 := runTraced("1")
+		assertL(t, len(locs1) == 1 && locs1[0].URI == targetURI, "baseline target-wt jump failed: %+v", locs1)
+		assertL(t, rec1 == 1, "baseline expected 1 recovery parse, got %d", rec1)
+
+		// Add 20 unrelated unsaved WorkflowTemplate buffers; prefilter must skip all 20 before YAML parsing.
+		for i := range 20 {
+			other := fmt.Sprintf("apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: unrelated-lib-%d\n  namespace: argo\nspec:\n  templates:\n    - name: step-%d\n      container:\n        image: alpine\n", i, i)
+			u := lmust(fileuri.FromPath(filepath.Join(root, fmt.Sprintf("other-%d.yaml", i))))
+			s.buffers[u] = buffer{snapshot: lmust(c.documents.Open(source.URI(u), other)), version: 1}
+		}
+
+		locs2, src2, rec2 := runTraced("2")
+		assertL(t, len(locs2) == 1 && locs2[0].URI == targetURI, "target-wt jump with 20 unrelated buffers failed: %+v", locs2)
+		assertL(t, src2 == src1 && rec2 == 1, "unrelated open WorkflowTemplate buffers must be prefiltered before parsing: before src=%d after src=%d rec=%d", src1, src2, rec2)
+	})
 }

@@ -1009,20 +1009,38 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 			proofs = append(proofs, proof)
 		}
 	}
+	var wantNames []string
+	allNamesKnown := true
+	for _, k := range keys {
+		var id [3]string
+		if json.Unmarshal([]byte(k), &id) != nil || id[2] == "" {
+			allNamesKnown = false
+			break
+		}
+		if !slices.Contains(wantNames, id[2]) {
+			wantNames = append(wantNames, id[2])
+		}
+	}
 	var pendingOpen []string
 	for addr, b := range buffers {
 		u := source.URI(addr)
 		if u == caller.Snapshot.URI() || exclude[u] || matched[u] || b.unavailable != "" {
 			continue
 		}
-		if !strings.Contains(b.snapshot.Text(), "WorkflowTemplate") {
+		text := b.snapshot.Text()
+		if !strings.Contains(text, "WorkflowTemplate") {
+			continue
+		}
+		// Mirrors the literal "WorkflowTemplate" prefilter above: skip open buffers
+		// that cannot declare any requested DNS-label resource name.
+		if allNamesKnown && !slices.ContainsFunc(wantNames, func(name string) bool { return strings.Contains(text, name) }) {
 			continue
 		}
 		p, pErr := filePath(addr)
 		if pErr != nil || bestRoot(roots, addr) != root || filepath.Base(p) == ".argo-workflows-ls.yaml" {
 			continue
 		}
-		if workspace.HelmTemplate(root, p) && helmsource.HasActions(b.snapshot.Text()) {
+		if workspace.HelmTemplate(root, p) && helmsource.HasActions(text) {
 			continue
 		}
 		if rootReady {
@@ -1052,6 +1070,9 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 		}
 		doc, dErr := workspace.OpenDocument(header, buffers[addr].snapshot, override)
 		if dErr == nil && doc.Target.ID == caller.Target.ID {
+			if c != nil {
+				c.facts.Restore(ctx, workspace.Workspace{Documents: []workspace.Document{doc}})
+			}
 			docs = append(docs, doc)
 		}
 	}

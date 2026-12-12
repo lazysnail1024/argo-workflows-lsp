@@ -589,17 +589,33 @@ func (s *session) recoverDefinitions(ctx context.Context, d workspace.Document, 
 	}
 	uri := string(d.Snapshot.URI())
 	root := s.root(uri)
-	defaultNS := ""
 	var header workspace.Workspace
-	hasHeader := false
-	if root != "" {
-		if h, hErr := s.helmHeader(ctx, root); hErr == nil {
-			header = h
-			defaultNS = h.Config.DefaultNamespace
-			hasHeader = true
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
+	var headerLoaded, hasHeader bool
+	var headerErr error
+	loadHeader := func() (workspace.Workspace, bool, error) {
+		if headerLoaded {
+			return header, hasHeader, headerErr
 		}
+		headerLoaded = true
+		if root == "" {
+			return workspace.Workspace{}, false, nil
+		}
+		h, hErr := s.helmHeader(ctx, root)
+		if hErr != nil {
+			if ctx.Err() != nil {
+				headerErr = ctx.Err()
+			}
+			return workspace.Workspace{}, false, headerErr
+		}
+		header, hasHeader = h, true
+		return header, true, nil
+	}
+	defaultNS := func() (string, error) {
+		h, ok, err := loadHeader()
+		if !ok || err != nil {
+			return "", err
+		}
+		return h.Config.DefaultNamespace, nil
 	}
 	local, query, err := analysis.RecoverDefinition(ctx, d.Snapshot, defaultNS, d.Target.ID, d.Target.Version, pos, wantLocal, wsFailed)
 	if err != nil {
@@ -608,14 +624,21 @@ func (s *session) recoverDefinitions(ctx context.Context, d workspace.Document, 
 	if len(local) > 0 {
 		return local, nil
 	}
-	if query == nil || !hasHeader {
+	if query == nil {
+		return []analysis.Location{}, nil
+	}
+	h, ok, hErr := loadHeader()
+	if hErr != nil {
+		return nil, hErr
+	}
+	if !ok {
 		return []analysis.Location{}, nil
 	}
 	var extDocs []workspace.Document
 	if s.catalog != nil {
 		var extProofs []catalogProof
 		var extErr error
-		extDocs, extProofs, extErr = s.catalog.documentsForKeys(ctx, root, s.override, s.roots, header, d, []index.Key{query.Key}, s.buffers, nil)
+		extDocs, extProofs, extErr = s.catalog.documentsForKeys(ctx, root, s.override, s.roots, h, d, []index.Key{query.Key}, s.buffers, nil)
 		if extErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -624,7 +647,7 @@ func (s *session) recoverDefinitions(ctx context.Context, d workspace.Document, 
 		}
 		s.proofs = append(s.proofs, extProofs...)
 	}
-	targetWS := header
+	targetWS := h
 	targetWS.IncompleteScopes = map[string]bool{}
 	targetWS.Documents = append([]workspace.Document{d}, extDocs...)
 	return analysis.ResolveRecoveredExternalDefinitions(ctx, query, targetWS), ctx.Err()

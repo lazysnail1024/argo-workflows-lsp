@@ -1,11 +1,15 @@
 package analysis
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
+	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
@@ -853,5 +857,318 @@ func TestRecoveryReviewEdgeCases(t *testing.T) {
 		snap := amust(source.New("file:///ws/dupkey.yaml", 1, dupKeyDoc))
 		q, err := RecoverExternalQuery(ctx, snap, "argo", "", "3.6.0", recPosAt(t, dupKeyDoc, "name: shared-lib", 6), true)
 		assertT(t, err == nil && q == nil, "complete doc failing strict projection must not recover external query, got %+v", q)
+	})
+}
+
+func extractRecoveryWorkCounters(t *testing.T, logText string) (recoveryCalls, sourceCalls int) {
+	t.Helper()
+	var rec struct {
+		Work struct {
+			ParseRecoveryCalls int `json:"parseRecoveryCalls"`
+			ParseSourceCalls   int `json:"parseSourceCalls"`
+		} `json:"work"`
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logText), "\n") {
+		if strings.Contains(line, `"event":"finish"`) {
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("unmarshal worktrace: %v", err)
+			}
+			return rec.Work.ParseRecoveryCalls, rec.Work.ParseSourceCalls
+		}
+	}
+	t.Fatalf("missing worktrace finish line in %q", logText)
+	return 0, 0
+}
+
+func TestRecoveryWorktraceParseBudget(t *testing.T) {
+	measure := func(t *testing.T, fn func(ctx context.Context)) (int, int) {
+		t.Helper()
+		var buf bytes.Buffer
+		tracer, closeTrace := worktrace.NewEnabled(&buf)
+		span := tracer.Begin("request", "recovery", json.RawMessage("1"))
+		span.Start()
+		fn(WithInvocation(span.Context(context.Background())))
+		span.Done()
+		span.Finish("delivered")
+		closeTrace()
+		return extractRecoveryWorkCounters(t, buf.String())
+	}
+
+	t.Run("eof-bare-key-after-block-scalar-script-uses-single-recovery-parse", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: bare-key-script",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      script:",
+			"        image: alpine",
+			"        command: [sh]",
+			"        source: |",
+			"          if [ -f /tmp/x ]; then echo \"{don't\"; fi",
+			"    - name: next",
+			"      container:",
+			"        image: alpine",
+			"        workingDir",
+			"",
+		}, "\n")
+		snap := amust(source.New("file:///ws/bare.yaml", 1, doc))
+		var syms []M
+		recCalls, srcCalls := measure(t, func(ctx context.Context) {
+			syms = DocumentSymbols(ctx, snap, "3.6.0")
+		})
+		assertT(t, len(syms) == 2, "expected 2 recovered templates, got %+v", syms)
+		assertT(t, srcCalls == 1 && recCalls == 1, "bare key EOF must use 1 source + 1 recovery parse (no 6 wasted flow parses), got src=%d rec=%d", srcCalls, recCalls)
+	})
+
+	t.Run("eof-nested-flow-depth2-uses-single-recovery-parse", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: flow-d2",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      container:",
+			"        image: alpine",
+			"        env: [{name: A",
+			"",
+		}, "\n")
+		snap := amust(source.New("file:///ws/flow2.yaml", 1, doc))
+		var locs []Location
+		recCalls, srcCalls := measure(t, func(ctx context.Context) {
+			var err error
+			locs, err = RecoverLocalDefinitions(ctx, snap, "3.6.0", recPosAt(t, doc, "entrypoint: run", 12))
+			assertT(t, err == nil, "err=%v", err)
+		})
+		assertT(t, len(locs) == 1 && locs[0].Range.Start.Line == recLineOf(t, doc, "- name: run"), "locs=%+v", locs)
+		assertT(t, srcCalls == 1 && recCalls == 1, "depth-2 flow EOF must use exact 1 recovery parse, got src=%d rec=%d", srcCalls, recCalls)
+	})
+
+	t.Run("eof-multiline-flow-ending-in-plain-word-uses-flow-closer-not-bare-key", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: multi-flow",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      container:",
+			"        image: alpine",
+			"        args: [",
+			"          hello",
+		}, "\n")
+		snap := amust(source.New("file:///ws/multiflow.yaml", 1, doc))
+		var syms []M
+		recCalls, _ := measure(t, func(ctx context.Context) {
+			syms = DocumentSymbols(ctx, snap, "3.6.0")
+		})
+		assertT(t, len(syms) == 1 && syms[0]["name"] == "run", "multiline flow EOF must recover template, got %+v", syms)
+		assertT(t, recCalls == 1, "multiline flow EOF must take 1 recovery parse, got %d", recCalls)
+	})
+
+	t.Run("unrecoverable-eof-depth3-and-unclosed-quote-do-zero-recovery-parses", func(t *testing.T) {
+		depth3 := "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: d3\nspec:\n  entrypoint: run\n  templates:\n    - name: run\n      container:\n        args: [[[a\n"
+		snapD3 := amust(source.New("file:///ws/d3.yaml", 1, depth3))
+		recCalls, _ := measure(t, func(ctx context.Context) {
+			syms := DocumentSymbols(ctx, snapD3, "3.6.0")
+			assertT(t, len(syms) == 0, "depth 3 must refuse, got %+v", syms)
+		})
+		assertT(t, recCalls == 0, "depth-3 flow must do 0 recovery parses, got %d", recCalls)
+
+		unclosedQuote := "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: q\nspec:\n  entrypoint: run\n  templates:\n    - name: run\n      container:\n        image: \"alpine\n"
+		snapQ := amust(source.New("file:///ws/q.yaml", 1, unclosedQuote))
+		recCalls, _ = measure(t, func(ctx context.Context) {
+			syms := DocumentSymbols(ctx, snapQ, "3.6.0")
+			assertT(t, len(syms) == 0, "unclosed quote must refuse, got %+v", syms)
+		})
+		assertT(t, recCalls == 0, "unclosed quote must do 0 recovery parses, got %d", recCalls)
+	})
+
+	t.Run("quoted-keys-in-damaged-doc-still-recover-cleanly", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"\"apiVersion\": argoproj.io/v1alpha1",
+			"'kind': Workflow",
+			"metadata:",
+			"  \"name\": quoted-keys",
+			"spec:",
+			"  'entrypoint': worker",
+			"  \"templates\":",
+			"    - 'name': worker",
+			"      container:",
+			"        image: alpine",
+			"        args: [a, b",
+			"",
+		}, "\n")
+		snap := amust(source.New("file:///ws/quotedkeys.yaml", 1, doc))
+		syms := DocumentSymbols(context.Background(), snap, "3.6.0")
+		assertT(t, len(syms) == 1 && syms[0]["name"] == "worker", "quoted keys must recover symbols, got %+v", syms)
+		locs, err := RecoverLocalDefinitions(context.Background(), snap, "3.6.0", recPosAt(t, doc, "'entrypoint': worker", 14))
+		assertT(t, err == nil && len(locs) == 1 && locs[0].Range.Start.Line == recLineOf(t, doc, "'name': worker"), "quoted keys must recover def, got %+v", locs)
+	})
+
+	t.Run("midfile-closed-depth3-flow-and-plain-scalar-quotes-brackets-and-compact-block-scalars", func(t *testing.T) {
+		// 1. Mid-file closed depth-3 flow collections followed by EOF bare key and EOF unclosed flow.
+		depth3Closed := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: nested-flow",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      container:",
+			"        image: alpine",
+			"        env: [{name: A, valueFrom: {configMapKeyRef: {name: cm, key: k}}}]",
+			"        workingDir",
+			"",
+		}, "\n")
+		snapD3Closed := amust(source.New("file:///ws/d3closed.yaml", 1, depth3Closed))
+		var syms []M
+		recCalls, _ := measure(t, func(ctx context.Context) {
+			syms = DocumentSymbols(ctx, snapD3Closed, "3.6.0")
+		})
+		assertT(t, len(syms) == 1 && syms[0]["name"] == "run" && recCalls == 1, "closed depth-3 flow + bare key must recover in 1 parse, syms=%+v rec=%d", syms, recCalls)
+
+		// 2. Plain scalars containing Argo {{=...[0]}}, unmatched quotes, and unmatched/mismatched brackets.
+		plainTricky := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: plain-tricky",
+			"  annotations:",
+			"    note: say \"hello",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      container:",
+			"        image: my-repo/app:{{=inputs.parameters.tags[0]}}",
+			"        args:",
+			"          - echo [unclosed",
+			"          - echo {a]",
+			"        command: [echo \"hi, bye]",
+			"        workingDir",
+			"",
+		}, "\n")
+		snapPlain := amust(source.New("file:///ws/plaintricky.yaml", 1, plainTricky))
+		recCalls, _ = measure(t, func(ctx context.Context) {
+			syms = DocumentSymbols(ctx, snapPlain, "3.6.0")
+		})
+		assertT(t, len(syms) == 1 && syms[0]["name"] == "run" && recCalls == 1, "plain scalar quotes/brackets/expr must recover in 1 parse, syms=%+v rec=%d", syms, recCalls)
+
+		// 3. Compact sequence mapping block scalar (- key: |2 and empty - key: |) followed by sibling keys and EOF unclosed flow.
+		compactExplicit := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: compact-block-scalar",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      inputs:",
+			"        parameters:",
+			"          - description: |2",
+			"              hello [not-a-flow",
+			"            name: p1",
+			"            enum: [a, b",
+			"",
+		}, "\n")
+		snapCompact1 := amust(source.New("file:///ws/compact1.yaml", 1, compactExplicit))
+		recCalls, _ = measure(t, func(ctx context.Context) {
+			syms = DocumentSymbols(ctx, snapCompact1, "3.6.0")
+		})
+		assertT(t, len(syms) == 2 && recCalls == 1, "compact - key: |2 must not swallow sibling enum: [a, b, syms=%+v rec=%d", syms, recCalls)
+
+		compactEmpty := strings.Join([]string{
+			"apiVersion: argoproj.io/v1alpha1",
+			"kind: Workflow",
+			"metadata:",
+			"  name: compact-block-empty",
+			"spec:",
+			"  entrypoint: run",
+			"  templates:",
+			"    - name: run",
+			"      inputs:",
+			"        parameters:",
+			"          - description: |",
+			"            name: p1",
+			"            enum: [a, b",
+			"",
+		}, "\n")
+		snapCompact2 := amust(source.New("file:///ws/compact2.yaml", 1, compactEmpty))
+		recCalls, _ = measure(t, func(ctx context.Context) {
+			syms = DocumentSymbols(ctx, snapCompact2, "3.6.0")
+		})
+		assertT(t, len(syms) == 2 && recCalls == 1, "compact empty - key: | must not swallow sibling enum: [a, b, syms=%+v rec=%d", syms, recCalls)
+	})
+}
+
+func makeLargeDamagedWorkflow(templates int, tail string) string {
+	var b strings.Builder
+	b.WriteString("apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: large-wf\n  namespace: argo\nspec:\n  entrypoint: tmpl-0\n  templates:\n")
+	for i := range templates {
+		fmt.Fprintf(&b, "    - name: tmpl-%d\n      inputs:\n        parameters:\n          - name: p-%d\n      container:\n        image: alpine\n        args: [\"echo\", \"{{inputs.parameters.p-%d}}\"]\n", i, i, i)
+	}
+	b.WriteString(tail)
+	return b.String()
+}
+
+func BenchmarkDamagedRecovery(b *testing.B) {
+	bareText := makeLargeDamagedWorkflow(200, "    - name: tail\n      container:\n        image: alpine\n        workingDir\n")
+	bareSnap := amust(source.New("file:///bench/bare.yaml", 1, bareText))
+	barePos := amust(bareSnap.Position(strings.Index(bareText, "entrypoint: tmpl-0") + 12))
+
+	flow2Text := makeLargeDamagedWorkflow(200, "    - name: tail\n      container:\n        image: alpine\n        env: [{name: X\n")
+	flow2Snap := amust(source.New("file:///bench/flow2.yaml", 1, flow2Text))
+
+	midText := "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: large-mid\nspec:\n  entrypoint: tmpl-0\n  templates:\n    - name: broken\n      container:\n        args: [a, b\n        image: alpine\n" +
+		strings.TrimPrefix(makeLargeDamagedWorkflow(200, ""), "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: large-wf\n  namespace: argo\nspec:\n  entrypoint: tmpl-0\n  templates:\n")
+	midSnap := amust(source.New("file:///bench/mid.yaml", 1, midText))
+
+	b.Run("DocumentSymbols/eof-bare-key-200t", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			syms := DocumentSymbols(WithInvocation(context.Background()), bareSnap, "3.6.0")
+			if len(syms) < 400 {
+				b.Fatalf("unexpected symbol count %d", len(syms))
+			}
+		}
+	})
+	b.Run("DocumentSymbols/eof-flow-depth2-200t", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			syms := DocumentSymbols(WithInvocation(context.Background()), flow2Snap, "3.6.0")
+			if len(syms) < 400 {
+				b.Fatalf("unexpected symbol count %d", len(syms))
+			}
+		}
+	})
+	b.Run("DocumentSymbols/midfile-200t", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			syms := DocumentSymbols(WithInvocation(context.Background()), midSnap, "3.6.0")
+			if len(syms) < 400 {
+				b.Fatalf("unexpected symbol count %d", len(syms))
+			}
+		}
+	})
+	b.Run("RecoverLocalDefinitions/eof-bare-key-200t", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			locs, err := RecoverLocalDefinitions(WithInvocation(context.Background()), bareSnap, "3.6.0", barePos)
+			if err != nil || len(locs) != 1 {
+				b.Fatalf("unexpected result locs=%+v err=%v", locs, err)
+			}
+		}
 	})
 }
