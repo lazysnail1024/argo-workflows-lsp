@@ -355,11 +355,14 @@ func (s *Store) writeFile(name string, data []byte, previous *fileState) (fileSt
 		return fileState{}, err
 	}
 	info, infoErr := f.Stat()
+	committed := false
 	defer func() {
 		f.Close()
-		cur, e := s.root.Lstat(temp)
-		if temp != name && e == nil && regular(cur) && info != nil && os.SameFile(info, cur) {
-			_ = s.root.Remove(temp)
+		if temp != name || !committed {
+			cur, e := s.root.Lstat(temp)
+			if e == nil && regular(cur) && info != nil && os.SameFile(info, cur) {
+				_ = s.root.Remove(temp)
+			}
 		}
 	}()
 	if infoErr != nil {
@@ -378,20 +381,26 @@ func (s *Store) writeFile(name string, data []byte, previous *fileState) (fileSt
 	if err := cmp.Or(f.Close(), s.check()); err != nil {
 		return fileState{}, err
 	}
+	sum := sha256.Sum256(data)
+	sumHex := hex.EncodeToString(sum[:])
 	if previous != nil {
 		if _, err := verifyFile(s.root, previous.record, previous.info); err != nil {
+			return fileState{}, err
+		}
+		tempRecord := File{Name: temp, Size: int64(len(data)), SHA256: sumHex, Mode: uint32(info.Mode())}
+		if _, err := verifyFile(s.root, tempRecord, info); err != nil {
 			return fileState{}, err
 		}
 		if err := s.root.Rename(temp, name); err != nil {
 			return fileState{}, err
 		}
 	}
-	sum := sha256.Sum256(data)
-	record := File{Name: name, Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:]), Mode: uint32(info.Mode())}
+	record := File{Name: name, Size: int64(len(data)), SHA256: sumHex, Mode: uint32(info.Mode())}
 	verified, err := verifyFile(s.root, record, info)
 	if err != nil {
 		return fileState{}, err
 	}
+	committed = true
 	return fileState{record, verified}, nil
 }
 func (s *Store) Write(name string, data []byte) error {
@@ -582,7 +591,10 @@ func inspect(n *namespace, name string) (inspected, error) {
 		}
 		result.files = append(result.files, fileState{r, verified})
 	}
-	if err := cmp.Or(exactNames(result.root, metadata.Files), sameDirectory(n.base, name, result.info)); err != nil {
+	if _, err := verifyFile(result.root, marker.record, marker.info); err != nil {
+		return result, err
+	}
+	if err := cmp.Or(exactNames(result.root, metadata.Files), n.check(), sameDirectory(n.base, name, result.info)); err != nil {
 		return result, err
 	}
 	result.entry.Owned, result.entry.Files, result.entry.CreatedAt, result.marker = true, metadata.Files, metadata.CreatedAt, marker

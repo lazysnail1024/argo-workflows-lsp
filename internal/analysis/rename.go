@@ -837,6 +837,12 @@ func renameControlPath(p []string) bool {
 	if len(p) == 1 && p[0] == "workflowTemplateRef" {
 		return true
 	}
+	if len(p) == 2 && p[0] == "templateDefaults" {
+		switch p[1] {
+		case "dag", "steps", "inputs", "outputs", "hooks", "onExit", "inline":
+			return true
+		}
+	}
 	if len(p) == 6 && p[0] == "templates" && p[1] == "*" && p[2] == "outputs" && (p[3] == "parameters" || p[3] == "artifacts") && p[4] == "*" && p[5] == "globalName" {
 		return true
 	}
@@ -1016,9 +1022,14 @@ func selectResourceRename(ctx context.Context, w workspace.Workspace, uri string
 	if sel.identity.kind == "WorkflowTemplate" && !staticNS(sel.identity.namespace) {
 		return sel, Refuse("TARGET_UNKNOWN", "position has no static resource name with known namespace", sel.selection)
 	}
+	var unknownNSDecls []Location
 	each(sel.resources, func(r resource) {
 		addIf(&decls, resID(r) == sel.identity, nodeLoc(r.document.Snapshot, mn(r.root, "metadata", "name")))
+		addIf(&unknownNSDecls, sel.identity.kind == "WorkflowTemplate" && r.kind == "WorkflowTemplate" && r.name == sel.identity.name && !staticNS(r.namespace), nodeLoc(r.document.Snapshot, mn(r.root, "metadata", "name")))
 	})
+	if len(unknownNSDecls) > 0 {
+		return sel, Refuse("TARGET_UNKNOWN", "unknown namespace on same-name WorkflowTemplate prevents proving resource rename", unknownNSDecls...)
+	}
 	if len(decls) == 0 {
 		return sel, Refuse("TARGET_UNKNOWN", "resource name does not have a known declaration", sel.selection)
 	}
@@ -1074,6 +1085,13 @@ func RenameResource(ctx context.Context, w workspace.Workspace, uri string, pos 
 	if slices.ContainsFunc(selected.resources, func(r resource) bool { return resID(r) == nextID }) {
 		return nil, errors.New("new resource name conflicts with a declaration")
 	}
+	var unknownNewDecls []Location
+	each(selected.resources, func(r resource) {
+		addIf(&unknownNewDecls, selected.identity.kind == "WorkflowTemplate" && r.kind == "WorkflowTemplate" && r.name == newName && !staticNS(r.namespace), nodeLoc(r.document.Snapshot, mn(r.root, "metadata", "name")))
+	})
+	if len(unknownNewDecls) > 0 {
+		return nil, Refuse("TARGET_UNKNOWN", "unknown namespace on same-name WorkflowTemplate prevents proving conflict-free rename", unknownNewDecls...)
+	}
 	plans = map[source.URI]edit.Plan{}
 	for _, use := range selected.occurrences {
 		r := selected.resources[use.resource]
@@ -1085,6 +1103,10 @@ func RenameResource(ctx context.Context, w workspace.Workspace, uri string, pos 
 		plan := plans[key]
 		plan.BaseRevision, plan.Replacements = part.BaseRevision, append(plan.Replacements, part.Replacements...)
 		plans[key] = plan
+	}
+	for uri, plan := range plans {
+		slices.SortFunc(plan.Replacements, func(a, b edit.Replacement) int { return cmp.Compare(a.Span.Start, b.Span.Start) })
+		plans[uri] = plan
 	}
 	after := selected.input
 	after.Documents = slices.Clone(selected.input.Documents)

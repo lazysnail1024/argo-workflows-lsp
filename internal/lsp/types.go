@@ -110,6 +110,7 @@ type (
 	pendingAction struct {
 		uri, title, version, fingerprint, scope string
 		epoch                                   uint64
+		docVersion                              int32
 		revision                                source.Revision
 		plan                                    edit.Plan
 		local                                   bool
@@ -233,6 +234,7 @@ type (
 		epoch    uint64
 		states   map[index.Scope]uint64
 		files    map[source.URI]catalogInput
+		buffers  map[source.URI]source.Revision
 		repaired bool
 	}
 	catalogSnapshot struct {

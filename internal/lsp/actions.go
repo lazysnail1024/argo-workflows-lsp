@@ -124,7 +124,7 @@ func (s *session) localEditWorkspace(d workspace.Document) (workspace.Workspace,
 	return w, err
 }
 
-func (s *session) addAction(uri, title, ver, fp, scope string, rev source.Revision, plan edit.Plan, local bool) lspCodeAction {
+func (s *session) addAction(uri, title, ver, fp, scope string, docVer int32, rev source.Revision, plan edit.Plan, local bool) lspCodeAction {
 	s.actionSequence++
 	plan.Replacements = slices.Clone(plan.Replacements)
 	for i, r := range plan.Replacements {
@@ -132,7 +132,7 @@ func (s *session) addAction(uri, title, ver, fp, scope string, rev source.Revisi
 		plan.Replacements[i].NewText = strings.Clone(r.NewText)
 	}
 	token := fmt.Sprintf("%d:%d", s.epoch, s.actionSequence)
-	s.actions[token] = pendingAction{uri, title, ver, fp, scope, s.epoch, rev, plan, local}
+	s.actions[token] = pendingAction{uri, title, ver, fp, scope, s.epoch, docVer, rev, plan, local}
 	return lspCodeAction{Title: title, Kind: "quickfix", Data: &actionTokenData{Token: token}}
 }
 
@@ -186,6 +186,9 @@ func (s *session) handleEdit(m message) (bool, int, error) {
 			return false, 0, wrapRefErr(-32602, m.Method, analysis.Refuse("TARGET_UNKNOWN", "experimental target edits are disabled"))
 		}
 		b, opened := s.buffers[act.uri]
+		if !opened || b.unavailable != "" || b.version != act.docVersion || b.snapshot.Revision() != act.revision {
+			return false, 0, newRPCErr(-32801, "code action input changed")
+		}
 		var w workspace.Workspace
 		var wErr error
 		if act.local {
@@ -196,7 +199,7 @@ func (s *session) handleEdit(m message) (bool, int, error) {
 		} else {
 			w, wErr = s.documentWorkspace(act.uri, act.scope)
 		}
-		if wErr != nil || !opened || b.snapshot.Revision() != act.revision || s.actionFingerprint(w, act.local) != act.fingerprint {
+		if wErr != nil || s.actionFingerprint(w, act.local) != act.fingerprint {
 			return false, 0, newRPCErr(-32801, "code action input changed")
 		}
 		if _, err := edit.Apply(b.snapshot, b.snapshot.Revision()+1, act.plan); err != nil {
@@ -296,7 +299,7 @@ func (s *session) handleEdit(m message) (bool, int, error) {
 	collect := func(w workspace.Workspace, fp string, isLocal bool) {
 		for _, fix := range append(slices.Clone(fieldFixes), analysis.ValueFixes(analysis.WithLogicalResult(ctx), w, d, p.Range)...) {
 			if (isLocal && analysis.SafeLocalPlan(ctx, w, d, fix.Plan) == nil) || (!isLocal && (fix.Code != "FIX_FIELD_NAME" || analysis.SafeScopePlan(ctx, w, d, fix.Plan) == nil)) {
-				result = append(result, s.addAction(string(d.Snapshot.URI()), fix.Title, d.Target.Version, fp, d.Target.Scope, d.Snapshot.Revision(), fix.Plan, isLocal))
+				result = append(result, s.addAction(string(d.Snapshot.URI()), fix.Title, d.Target.Version, fp, d.Target.Scope, b.version, d.Snapshot.Revision(), fix.Plan, isLocal))
 			}
 		}
 	}
@@ -365,7 +368,7 @@ func (s *session) configPinActions(ctx context.Context, uri string, b buffer, rn
 	if mismatch {
 		return result
 	}
-	return append(result, s.addAction(uri, fix.Title, "", s.actionFingerprint(w, false), "", b.snapshot.Revision(), fix.Plan, false))
+	return append(result, s.addAction(uri, fix.Title, "", s.actionFingerprint(w, false), "", b.version, b.snapshot.Revision(), fix.Plan, false))
 }
 
 func proveRenameSelection(ctx context.Context, w workspace.Workspace, d workspace.Document, pos source.Position, resName bool) (any, []source.URI, error) {

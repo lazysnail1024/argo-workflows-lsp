@@ -1,0 +1,641 @@
+{
+  "schemaVersion": 1,
+  "modules": [
+    {
+      "module": "ToolkitTypesAndSource",
+      "layer": 0,
+      "summary": "Upstream k8s-crd-toolkit source and edit public contract (atomic non-overlapping reverse-order edit.Apply).",
+      "goFiles": [
+        "contracts/toolkit-design-8.md",
+        "contracts/toolkit.lock.json"
+      ],
+      "symbols": [
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "edit.Apply",
+          "tla": "EditApply"
+        },
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "edit.Plan",
+          "tla": "ReplacementsConflict"
+        }
+      ],
+      "actions": [
+        "SliceText",
+        "SpliceText",
+        "ValidReplacement",
+        "ReplacementsConflict",
+        "EditApply"
+      ]
+    },
+    {
+      "module": "ToolkitYamlAndSchema",
+      "layer": 0,
+      "summary": "Upstream k8s-crd-toolkit yamlview, yamlvalue, and schemaquery public provenance and completeness contracts.",
+      "goFiles": [
+        "contracts/toolkit-design-8.md",
+        "internal/analysis/facts.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "func",
+          "name": "workflowMember",
+          "tla": "EffectiveOrigin"
+        },
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "func",
+          "name": "projectRaw",
+          "tla": "ProjectionAdmitted"
+        }
+      ],
+      "actions": [
+        "EffectiveOrigin",
+        "IsIndependentEditTarget",
+        "ProjectionAdmitted",
+        "SchemaQueryComplete"
+      ]
+    },
+    {
+      "module": "ToolkitIndex",
+      "layer": 0,
+      "summary": "Upstream k8s-crd-toolkit index public contract (Begin/Commit/Reuse/Remove tickets, pending hiding, scope migrations, generations).",
+      "goFiles": [
+        "contracts/toolkit-design-8.md",
+        "internal/lsp/catalog.go"
+      ],
+      "symbols": [
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "index.Index.Begin",
+          "tla": "IndexBegin"
+        },
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "index.Index.Commit",
+          "tla": "IndexCommit"
+        },
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "index.Index.Reuse",
+          "tla": "IndexReuse"
+        },
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "index.Index.Remove",
+          "tla": "IndexRemove"
+        }
+      ],
+      "actions": [
+        "IndexBegin",
+        "IndexCommit",
+        "IndexReuse",
+        "IndexRemove",
+        "IndexDefinitions",
+        "IndexDependents",
+        "IndexGetFile"
+      ]
+    },
+    {
+      "module": "ToolkitWorkspace",
+      "layer": 0,
+      "summary": "Upstream k8s-crd-toolkit workspace public contract (Documents overlay/read-ticket authority, WorkQueue retired tickets, Membership scans).",
+      "goFiles": [
+        "contracts/toolkit-design-8.md",
+        "internal/lsp/catalog.go"
+      ],
+      "symbols": [
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "workspace.Documents",
+          "tla": "DocsOpen"
+        },
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "workspace.WorkQueue",
+          "tla": "WQPut"
+        },
+        {
+          "file": "contracts/toolkit-design-8.md",
+          "kind": "contract",
+          "name": "workspace.Membership",
+          "tla": "MemFinish"
+        }
+      ],
+      "actions": [
+        "DocsOpen",
+        "DocsChange",
+        "DocsClose",
+        "DocsBeginRead",
+        "DocsPublishRead",
+        "WQPut",
+        "WQPop",
+        "WQComplete",
+        "WQRemove",
+        "MemStart",
+        "MemObserve",
+        "MemFinish"
+      ]
+    },
+    {
+      "module": "LSPCatalog",
+      "layer": 1,
+      "summary": "LSP multi-worker catalog discovery, readiness accounting, buffer/disk authority, and symbol proof validation.",
+      "goFiles": [
+        "internal/lsp/catalog.go",
+        "internal/lsp/types.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "type",
+          "name": "catalog",
+          "tla": "CatalogMark"
+        },
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "type",
+          "name": "catalogFile",
+          "tla": "IsStale"
+        },
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "type",
+          "name": "catalogReadiness",
+          "tla": "ApplyReadinessDelta"
+        },
+        {
+          "file": "internal/lsp/catalog.go",
+          "kind": "method",
+          "owner": "catalog",
+          "name": "refreshReadiness",
+          "tla": "RefreshReadiness"
+        },
+        {
+          "file": "internal/lsp/catalog.go",
+          "kind": "method",
+          "owner": "catalog",
+          "name": "mark",
+          "tla": "CatalogMark"
+        },
+        {
+          "file": "internal/lsp/catalog.go",
+          "kind": "method",
+          "owner": "catalog",
+          "name": "remove",
+          "tla": "CatalogRemove"
+        },
+        {
+          "file": "internal/lsp/catalog.go",
+          "kind": "method",
+          "owner": "catalog",
+          "name": "discoverRoot",
+          "tla": "DiscoverObserveFile"
+        },
+        {
+          "file": "internal/lsp/catalog.go",
+          "kind": "method",
+          "owner": "catalog",
+          "name": "process",
+          "tla": "WorkerCommit"
+        }
+      ],
+      "actions": [
+        "CoordOpenBuffer",
+        "CoordChangeBuffer",
+        "CoordCloseBuffer",
+        "DiscoverObserveFile",
+        "WorkerPop",
+        "WorkerReadPublish",
+        "WorkerIndexBegin",
+        "WorkerCommit",
+        "WorkerComplete"
+      ]
+    },
+    {
+      "module": "LSPScheduler",
+      "layer": 1,
+      "summary": "LSP event loop, two request lanes, asymmetric requestCurrent fencing, cloned buffer proof validation, and streaming diagnostics.",
+      "goFiles": [
+        "internal/lsp/scheduler.go",
+        "internal/lsp/handlers.go",
+        "internal/lsp/catalog.go",
+        "internal/lsp/types.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "type",
+          "name": "catalogProof",
+          "tla": "ProofsValid"
+        },
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "field",
+          "owner": "catalogProof",
+          "name": "buffers",
+          "tla": "BuffersCurrent"
+        },
+        {
+          "file": "internal/lsp/scheduler.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "requestCurrent",
+          "tla": "RequestCurrent"
+        },
+        {
+          "file": "internal/lsp/scheduler.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "proofsValid",
+          "tla": "BuffersCurrent"
+        },
+        {
+          "file": "internal/lsp/handlers.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "helmQuery",
+          "tla": "WorkerExecute"
+        },
+        {
+          "file": "internal/lsp/catalog.go",
+          "kind": "method",
+          "owner": "catalog",
+          "name": "documentsForKeys",
+          "tla": "WorkerExecute"
+        }
+      ],
+      "actions": [
+        "AcceptChange",
+        "AcceptConfigChange",
+        "AcceptShutdown",
+        "EnqueueRequest",
+        "CancelActiveRequest",
+        "DispatchLane",
+        "WorkerExecute",
+        "FinishLane",
+        "LaunchBG",
+        "BGEmitURI",
+        "BGFinish"
+      ]
+    },
+    {
+      "module": "LSPEditAndActions",
+      "layer": 1,
+      "summary": "LSP buffer lifecycle, oversized unavailable refusal, pendingAction token versioning, codeAction/resolve, and versioned documentChanges.",
+      "goFiles": [
+        "internal/lsp/actions.go",
+        "internal/lsp/handlers.go",
+        "internal/lsp/types.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "type",
+          "name": "pendingAction",
+          "tla": "ResolveCodeAction"
+        },
+        {
+          "file": "internal/lsp/types.go",
+          "kind": "field",
+          "owner": "pendingAction",
+          "name": "docVersion",
+          "tla": "ResolveCodeAction"
+        },
+        {
+          "file": "internal/lsp/actions.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "handleEdit",
+          "tla": "ResolveCodeAction"
+        },
+        {
+          "file": "internal/lsp/actions.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "actionFingerprint",
+          "tla": "RequestCodeAction"
+        },
+        {
+          "file": "internal/lsp/actions.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "checkResourceBuffers",
+          "tla": "RequestResourceRename"
+        },
+        {
+          "file": "internal/lsp/handlers.go",
+          "kind": "method",
+          "owner": "session",
+          "name": "refuseBuffer",
+          "tla": "DidChange"
+        }
+      ],
+      "actions": [
+        "DidOpen",
+        "DidChange",
+        "DidClose",
+        "RequestCodeAction",
+        "ResolveCodeAction",
+        "RequestResourceRename"
+      ]
+    },
+    {
+      "module": "AnalysisFactStore",
+      "layer": 1,
+      "summary": "Bounded LRU FactStore, per-invocation parse/projection caches, MergeInvocation, and aggregate logical-node expansion budgets.",
+      "goFiles": [
+        "internal/analysis/facts.go",
+        "internal/analysis/types.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/analysis/types.go",
+          "kind": "type",
+          "name": "FactStore",
+          "tla": "CaptureAndStore"
+        },
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "func",
+          "name": "MergeInvocation",
+          "tla": "WorkerParseAndProject"
+        },
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "func",
+          "name": "admitProjection",
+          "tla": "ProjectIntoMain"
+        },
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "method",
+          "owner": "FactStore",
+          "name": "Store",
+          "tla": "CaptureAndStore"
+        },
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "method",
+          "owner": "FactStore",
+          "name": "Restore",
+          "tla": "RestoreFromStore"
+        },
+        {
+          "file": "internal/analysis/facts.go",
+          "kind": "method",
+          "owner": "FactStore",
+          "name": "Delete",
+          "tla": "DeleteFromStore"
+        }
+      ],
+      "actions": [
+        "ParseIntoMain",
+        "ProjectIntoMain",
+        "WorkerParseAndProject",
+        "CaptureAndStore",
+        "RestoreFromStore",
+        "DeleteFromStore"
+      ]
+    },
+    {
+      "module": "ArgoSemantics",
+      "layer": 1,
+      "summary": "Argo Workflows semantic engine, 9 modeled version-gated rules, auto union soundness, DAG bitset reachability, and hooks self-visibility parity.",
+      "goFiles": [
+        "internal/analysis/semantics.go",
+        "internal/analysis/expr.go",
+        "internal/analysis/external.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/analysis/semantics.go",
+          "kind": "func",
+          "name": "analyzeLocalMulti",
+          "tla": "Inv_DAGBitsetMatchesDFS"
+        },
+        {
+          "file": "internal/analysis/expr.go",
+          "kind": "func",
+          "name": "versionFeatures",
+          "tla": "Inv_ModeledRuleBoundaries"
+        },
+        {
+          "file": "internal/analysis/expr.go",
+          "kind": "func",
+          "name": "argumentValueDecision",
+          "tla": "Inv_AutoIsUnionSound"
+        },
+        {
+          "file": "internal/analysis/expr.go",
+          "kind": "func",
+          "name": "missingArguments",
+          "tla": "Inv_ModeledRuleBoundaries"
+        }
+      ],
+      "actions": [
+        "Inv_DAGBitsetMatchesDFS",
+        "Inv_AutoIsUnionSound",
+        "Inv_ModeledRuleBoundaries",
+        "Inv_SemanticsMatchesRenameVisibility"
+      ]
+    },
+    {
+      "module": "SafeRefactoringAndQueries",
+      "layer": 1,
+      "summary": "Safe local and cross-file resource rename, FieldFixes, ValueFixes, SafeLocalPlan, SafeScopePlan, ExplainCompatibility, and CST recovery.",
+      "goFiles": [
+        "internal/analysis/rename.go",
+        "internal/analysis/fixes.go",
+        "internal/analysis/schema.go",
+        "internal/analysis/recovery.go",
+        "internal/analysis/editor.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/analysis/rename.go",
+          "kind": "func",
+          "name": "renameControlPath",
+          "tla": "EvalLocalRename"
+        },
+        {
+          "file": "internal/analysis/rename.go",
+          "kind": "func",
+          "name": "RenameLocal",
+          "tla": "EvalLocalRename"
+        },
+        {
+          "file": "internal/analysis/rename.go",
+          "kind": "func",
+          "name": "selectResourceRename",
+          "tla": "EvalResourceRename"
+        },
+        {
+          "file": "internal/analysis/rename.go",
+          "kind": "func",
+          "name": "resourceBindings",
+          "tla": "EvalResourceRename"
+        },
+        {
+          "file": "internal/analysis/rename.go",
+          "kind": "func",
+          "name": "RenameResource",
+          "tla": "EvalResourceRename"
+        },
+        {
+          "file": "internal/analysis/fixes.go",
+          "kind": "func",
+          "name": "noNewErrors",
+          "tla": "EvalFixesAndCompat"
+        },
+        {
+          "file": "internal/analysis/fixes.go",
+          "kind": "func",
+          "name": "SafeLocalPlan",
+          "tla": "EvalFixesAndCompat"
+        },
+        {
+          "file": "internal/analysis/fixes.go",
+          "kind": "func",
+          "name": "SafeScopePlan",
+          "tla": "EvalFixesAndCompat"
+        },
+        {
+          "file": "internal/analysis/schema.go",
+          "kind": "func",
+          "name": "ExplainCompatibility",
+          "tla": "EvalFixesAndCompat"
+        },
+        {
+          "file": "internal/analysis/recovery.go",
+          "kind": "func",
+          "name": "RecoverDefinition",
+          "tla": "EvalRecovery"
+        },
+        {
+          "file": "internal/analysis/recovery.go",
+          "kind": "func",
+          "name": "ResolveRecoveredExternalDefinitions",
+          "tla": "EvalRecovery"
+        }
+      ],
+      "actions": [
+        "EvalLocalRename",
+        "EvalResourceRename",
+        "EvalFixesAndCompat",
+        "EvalRecovery"
+      ]
+    },
+    {
+      "module": "HelmAndRenderCache",
+      "layer": 1,
+      "summary": "AdversaryFS TOCTOU verification for rendercache, workspace RenderRequest.Inputs, customRenderOutput, helmsource.Project, and CLI outputBudget.",
+      "goFiles": [
+        "internal/rendercache/cache.go",
+        "internal/workspace/render.go",
+        "internal/workspace/config.go",
+        "internal/helmsource/source.go",
+        "internal/cli/cmd_render.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/rendercache/cache.go",
+          "kind": "method",
+          "owner": "Store",
+          "name": "writeFile",
+          "tla": "RC_FinishSealRename"
+        },
+        {
+          "file": "internal/rendercache/cache.go",
+          "kind": "method",
+          "owner": "Store",
+          "name": "Seal",
+          "tla": "RC_BeginSealWriteTemp"
+        },
+        {
+          "file": "internal/rendercache/cache.go",
+          "kind": "func",
+          "name": "inspect",
+          "tla": "RC_InspectCommit"
+        },
+        {
+          "file": "internal/rendercache/cache.go",
+          "kind": "func",
+          "name": "Remove",
+          "tla": "RC_RemoveDir"
+        },
+        {
+          "file": "internal/workspace/render.go",
+          "kind": "method",
+          "owner": "RenderRequest",
+          "name": "Inputs",
+          "tla": "RI_PostCheckAndCommit"
+        },
+        {
+          "file": "internal/helmsource/source.go",
+          "kind": "func",
+          "name": "Project",
+          "tla": "StartHelmAndCLI"
+        },
+        {
+          "file": "internal/cli/cmd_render.go",
+          "kind": "func",
+          "name": "openCustomRenderOutput",
+          "tla": "RI_PostCheckAndCommit"
+        },
+        {
+          "file": "internal/cli/cmd_render.go",
+          "kind": "method",
+          "owner": "boundedOutput",
+          "name": "Write",
+          "tla": "CLI_WriteChunk"
+        }
+      ],
+      "actions": [
+        "RC_BeginSealWriteTemp",
+        "RC_FinishSealRename",
+        "RC_InspectCommit",
+        "RC_RemoveDir",
+        "RI_StatBefore",
+        "RI_Open",
+        "RI_Copy",
+        "RI_PostCheckAndCommit",
+        "CLI_WriteChunk"
+      ]
+    },
+    {
+      "module": "Trace_LSPScheduler",
+      "layer": 1,
+      "summary": "Concrete Go-to-TLA+ trace validation checking real LSP scheduler executions against LSPScheduler.",
+      "goFiles": [
+        "internal/lsp/tla_conformance_test.go",
+        "internal/lsp/scheduler.go"
+      ],
+      "symbols": [
+        {
+          "file": "internal/lsp/tla_conformance_test.go",
+          "kind": "func",
+          "name": "TestTLASchedulerReadOnlyCrossFileBufferFence",
+          "tla": "Inv_TraceOutcomesMatch"
+        }
+      ],
+      "actions": [
+        "TraceInit",
+        "TraceStep",
+        "TraceNext",
+        "Inv_TraceOutcomesMatch",
+        "Prop_TraceCompletes"
+      ]
+    }
+  ]
+}

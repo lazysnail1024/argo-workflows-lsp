@@ -253,11 +253,12 @@ func main() {
 		"native-build": cmdNativeBuild, "package-native": cmdPackageNative, "release-version": cmdReleaseVersion,
 		"release-stage": cmdReleaseStage, "release-collect": cmdReleaseCollect, "release-verify-tag": cmdReleaseVerifyTag,
 		"verify-reports": cmdVerifyReports, "run-e2e": cmdRunE2E, "install-tools": cmdInstallTools,
+		"install-tla": cmdInstallTLA, "verify-tla": cmdVerifyTLA,
 		"check-modeled-rules": cmdCheckModeledRules, "collect-catalog": cmdCollectCatalog, "normalize-schemas": cmdNormalizeSchemas,
 		"lint-repo": cmdLintRepo,
 	}
 	if len(os.Args) < 2 || os.Args[1] == "help" || os.Args[1] == "-h" || os.Args[1] == "--help" {
-		fmt.Fprintln(os.Stderr, "usage: devtool <native-build|package-native|release-version|release-stage|release-collect|release-verify-tag|verify-reports|run-e2e|install-tools|check-modeled-rules|collect-catalog|normalize-schemas|lint-repo> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: devtool <native-build|package-native|release-version|release-stage|release-collect|release-verify-tag|verify-reports|run-e2e|install-tools|install-tla|verify-tla|check-modeled-rules|collect-catalog|normalize-schemas|lint-repo> [flags]")
 		doIf(len(os.Args) < 2, func() { os.Exit(2) })
 		return
 	}
