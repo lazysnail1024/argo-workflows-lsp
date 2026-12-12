@@ -1,8 +1,13 @@
 -------------------------- MODULE ToolkitWorkspace --------------------------
 (***************************************************************************)
 (* Layer 0 contract specification for k8s-crd-toolkit/workspace            *)
-(* Covers Documents, WorkQueue, and Membership from                        *)
-(* contracts/toolkit-design-8.md (workspace section).                      *)
+(* Aligned directly with upstream workspace/documents.go, workqueue.go,    *)
+(* and membership.go (v0.0.1-alpha.7):                                     *)
+(*   - Documents uses a single monotonic `serial` allocated in Open,       *)
+(*     Change, and BeginRead; PublishRead reuses ticket.read as revision.  *)
+(*   - WorkQueue models ready vs overflow lanes, readyCapacity displacement*)
+(*     refill, retired running execution, and wake channel notification.   *)
+(*   - Membership models monotonic scan pass reconciliation.               *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -18,8 +23,7 @@ MinPri(a, b) == IF a <= b THEN a ELSE b
 (* 1. Authoritative Input Store (workspace.Documents)                      *)
 (***************************************************************************)
 DocsInit(URIs) == [
-    nextRev |-> 0,
-    nextTicket |-> 0,
+    serial |-> 0,
     open |-> [u \in URIs |-> NoSnap],
     pendingRead |-> [u \in URIs |-> 0],
     openBytes |-> 0
@@ -39,11 +43,10 @@ DocsOpen(docs, uri, content, size, limits) ==
     ELSE IF docs.pendingRead[uri] = 0 /\ DocsEntriesCount(docs) >= limits.entries THEN
         [ok |-> FALSE, err |-> "ErrLimit", snap |-> NoSnap, docs |-> docs]
     ELSE
-        LET rev == docs.nextRev + 1
-            snap == [present |-> TRUE, rev |-> rev, content |-> content, size |-> size]
+        LET next == docs.serial + 1
+            snap == [present |-> TRUE, rev |-> next, content |-> content, size |-> size]
             nextDocs == [
-                nextRev |-> rev,
-                nextTicket |-> docs.nextTicket,
+                serial |-> next,
                 open |-> [docs.open EXCEPT ![uri] = snap],
                 pendingRead |-> [docs.pendingRead EXCEPT ![uri] = 0],
                 openBytes |-> docs.openBytes + size
@@ -57,11 +60,10 @@ DocsChange(docs, uri, baseRev, content, size, limits) ==
     ELSE IF size > limits.fileBytes \/ (docs.openBytes - cur.size + size) > limits.openBytes THEN
         [ok |-> FALSE, err |-> "ErrLimit", snap |-> NoSnap, docs |-> docs]
     ELSE
-        LET rev == docs.nextRev + 1
-            snap == [present |-> TRUE, rev |-> rev, content |-> content, size |-> size]
+        LET next == docs.serial + 1
+            snap == [present |-> TRUE, rev |-> next, content |-> content, size |-> size]
             nextDocs == [
-                nextRev |-> rev,
-                nextTicket |-> docs.nextTicket,
+                serial |-> next,
                 open |-> [docs.open EXCEPT ![uri] = snap],
                 pendingRead |-> docs.pendingRead,
                 openBytes |-> docs.openBytes - cur.size + size
@@ -72,32 +74,31 @@ DocsClose(docs, uri) ==
     LET cur == docs.open[uri]
         existed == cur.present
         nextDocs == [
-            nextRev |-> docs.nextRev,
-            nextTicket |-> docs.nextTicket,
+            serial |-> docs.serial,
             open |-> [docs.open EXCEPT ![uri] = NoSnap],
             pendingRead |-> [docs.pendingRead EXCEPT ![uri] = 0],
             openBytes |-> IF existed THEN docs.openBytes - cur.size ELSE docs.openBytes
         ]
     IN [existed |-> existed, docs |-> nextDocs]
 
+(* BeginRead allocates from the single `serial` counter (documents.go:128). *)
 DocsBeginRead(docs, uri, limits) ==
     IF docs.open[uri].present THEN
         [ok |-> FALSE, err |-> "ErrOverlay", ticket |-> 0, docs |-> docs]
     ELSE IF docs.pendingRead[uri] = 0 /\ DocsEntriesCount(docs) >= limits.entries THEN
         [ok |-> FALSE, err |-> "ErrLimit", ticket |-> 0, docs |-> docs]
     ELSE
-        LET ticket == docs.nextTicket + 1
+        LET next == docs.serial + 1
             nextDocs == [
-                nextRev |-> docs.nextRev,
-                nextTicket |-> ticket,
+                serial |-> next,
                 open |-> docs.open,
-                pendingRead |-> [docs.pendingRead EXCEPT ![uri] = ticket],
+                pendingRead |-> [docs.pendingRead EXCEPT ![uri] = next],
                 openBytes |-> docs.openBytes
             ]
-        IN [ok |-> TRUE, err |-> "", ticket |-> ticket, docs |-> nextDocs]
+        IN [ok |-> TRUE, err |-> "", ticket |-> next, docs |-> nextDocs]
 
-(* PublishRead consumes a valid ticket even if FileBytes is exceeded, and *)
-(* never retains closed-file text in openBytes.                           *)
+(* PublishRead consumes a valid ticket unconditionally and publishes with   *)
+(* revision = ticket (NO second serial allocation; documents.go:135-147).   *)
 DocsPublishRead(docs, uri, ticket, content, size, limits) ==
     IF docs.open[uri].present \/ ticket = 0 \/ docs.pendingRead[uri] # ticket THEN
         [ok |-> FALSE, err |-> "ErrStale", snap |-> NoSnap, docs |-> docs]
@@ -106,96 +107,126 @@ DocsPublishRead(docs, uri, ticket, content, size, limits) ==
         IF size > limits.fileBytes THEN
             [ok |-> FALSE, err |-> "ErrLimit", snap |-> NoSnap, docs |-> consumed]
         ELSE
-            LET rev == docs.nextRev + 1
-                snap == [present |-> TRUE, rev |-> rev, content |-> content, size |-> size]
-                nextDocs == [consumed EXCEPT !.nextRev = rev]
-            IN [ok |-> TRUE, err |-> "", snap |-> snap, docs |-> nextDocs]
+            LET snap == [present |-> TRUE, rev |-> ticket, content |-> content, size |-> size]
+            IN [ok |-> TRUE, err |-> "", snap |-> snap, docs |-> consumed]
 
-(* DiscardRead releases only a still-matching pending read; never clobbers a *)
-(* newer worker's read or an open buffer.                                    *)
 DocsDiscardRead(docs, uri, ticket) ==
     IF ticket # 0 /\ docs.pendingRead[uri] = ticket THEN
         [released |-> TRUE, docs |-> [docs EXCEPT !.pendingRead[uri] = 0]]
     ELSE
         [released |-> FALSE, docs |-> docs]
 
-(* Invalidate revokes a pending disk read; an open buffer stays authoritative. *)
 DocsInvalidate(docs, uri) ==
     [docs EXCEPT !.pendingRead[uri] = 0]
 
 (***************************************************************************)
-(* 2. Bounded WorkQueue with Running & Retired Execution Reservations      *)
+(* 2. Bounded WorkQueue with Ready/Overflow Lanes, Retired Runs & Wake     *)
 (***************************************************************************)
-WQInit(URIs) == [
+WQInit(URIs, readyCap) == [
+    readyCap |-> readyCap,
     nextExec |-> 0,
     waiting |-> [u \in URIs |-> NoPri],
+    inReady |-> {},
+    inOverflow |-> {},
     running |-> [u \in URIs |-> 0],
-    retired |-> [u \in URIs |-> {}],
+    retired |-> [u \in URIs |-> FALSE],
     wake |-> FALSE
 ]
 
 WQWaiting(wq, uri) == wq.waiting[uri] # NoPri
-WQRunning(wq, uri) == wq.running[uri] # 0 \/ wq.retired[uri] # {}
+WQRunning(wq, uri) == wq.running[uri] # 0
 WQPending(wq, uri) == WQWaiting(wq, uri) \/ WQRunning(wq, uri)
 
 WQOutstandingCount(wq) ==
     Cardinality({u \in DOMAIN wq.waiting : WQPending(wq, u)})
 
-(* Ready queue holds unstarted URIs that are not currently running/retired. *)
-WQReadyURIs(wq) ==
-    {u \in DOMAIN wq.waiting : wq.waiting[u] # NoPri /\ ~WQRunning(wq, u)}
+WQLen(wq) == Cardinality(wq.inReady)
+WQBacklog(wq) == Cardinality(wq.inOverflow)
+
+(* Refill promotes highest-priority overflow items into ready (up to        *)
+(* readyCap), displacing strictly lower-priority ready items back to        *)
+(* overflow, and sets wake when ready is non-empty (workqueue.go:172-200).  *)
+RECURSIVE WQRefillLoop(_, _, _, _)
+WQRefillLoop(waitMap, rdy, ovf, cap) ==
+    IF ovf = {} THEN [inReady |-> rdy, inOverflow |-> ovf]
+    ELSE
+        LET bestOvf == CHOOSE u \in ovf : \A v \in ovf : waitMap[u] <= waitMap[v]
+            bestPri == waitMap[bestOvf]
+        IN IF Cardinality(rdy) < cap THEN
+               WQRefillLoop(waitMap, rdy \cup {bestOvf}, ovf \ {bestOvf}, cap)
+           ELSE
+               LET lowerReady == {d \in rdy : waitMap[d] > bestPri}
+               IN IF lowerReady = {} THEN
+                      [inReady |-> rdy, inOverflow |-> ovf]
+                  ELSE
+                      LET victim == CHOOSE d \in lowerReady : \A x \in lowerReady : waitMap[d] >= waitMap[x]
+                      IN WQRefillLoop(waitMap, (rdy \ {victim}) \cup {bestOvf}, (ovf \ {bestOvf}) \cup {victim}, cap)
+
+WQRefill(wq) ==
+    LET res == WQRefillLoop(wq.waiting, wq.inReady, wq.inOverflow, wq.readyCap)
+    IN [wq EXCEPT
+            !.inReady = res.inReady,
+            !.inOverflow = res.inOverflow,
+            !.wake = wq.wake \/ (res.inReady # {})
+       ]
+
+(* Poppable URIs are all items in ready or overflow lanes (workqueue.go:78) *)
+WQReadyURIs(wq) == wq.inReady \cup wq.inOverflow
 
 WQPut(wq, uri, pri, maxOutstanding) ==
     IF ~WQPending(wq, uri) /\ WQOutstandingCount(wq) >= maxOutstanding THEN
         [ok |-> FALSE, err |-> "ErrLimit", wq |-> wq]
+    ELSE IF WQWaiting(wq, uri) /\ pri >= wq.waiting[uri] THEN
+        [ok |-> TRUE, err |-> "", wq |-> wq]
     ELSE
-        LET nextPri == MinPri(wq.waiting[uri], pri)
-            nextWQ == [wq EXCEPT !.waiting[uri] = nextPri, !.wake = TRUE]
-        IN [ok |-> TRUE, err |-> "", wq |-> nextWQ]
+        LET rdy0 == wq.inReady \ {uri}
+            ovf0 == wq.inOverflow \ {uri}
+            ovf1 == IF wq.running[uri] = 0 THEN ovf0 \cup {uri} ELSE ovf0
+            w1 == [wq EXCEPT !.waiting[uri] = pri, !.inReady = rdy0, !.inOverflow = ovf1]
+        IN [ok |-> TRUE, err |-> "", wq |-> WQRefill(w1)]
 
-(* Pop reserves a single active execution for uri; no second worker can pop *)
-(* the same URI until Complete releases both active and retired executions. *)
 WQPop(wq, uri) ==
     IF uri \notin WQReadyURIs(wq) THEN
         [ok |-> FALSE, ticket |-> [uri |-> uri, pri |-> NoPri, exec |-> 0], wq |-> wq]
     ELSE
         LET exec == wq.nextExec + 1
             pri == wq.waiting[uri]
-            nextWQ == [
-                nextExec |-> exec,
-                waiting |-> [wq.waiting EXCEPT ![uri] = NoPri],
-                running |-> [wq.running EXCEPT ![uri] = exec],
-                retired |-> wq.retired,
-                wake |-> wq.wake
-            ]
-        IN [ok |-> TRUE, ticket |-> [uri |-> uri, pri |-> pri, exec |-> exec], wq |-> nextWQ]
+            w1 == [wq EXCEPT
+                    !.nextExec = exec,
+                    !.waiting[uri] = NoPri,
+                    !.inReady = wq.inReady \ {uri},
+                    !.inOverflow = wq.inOverflow \ {uri},
+                    !.running[uri] = exec,
+                    !.retired[uri] = FALSE
+                  ]
+        IN [ok |-> TRUE, ticket |-> [uri |-> uri, pri |-> pri, exec |-> exec], wq |-> WQRefill(w1)]
 
-(* Complete releases the exact execution reservation and admits deferred reruns. *)
 WQComplete(wq, ticket) ==
     LET u == ticket.uri
         e == ticket.exec
-    IN IF e = 0 THEN
+    IN IF e = 0 \/ wq.running[u] # e THEN
         [active |-> FALSE, wq |-> wq]
-    ELSE IF wq.running[u] = e THEN
-        LET hasRerun == wq.waiting[u] # NoPri
-            nextWQ == [wq EXCEPT !.running[u] = 0, !.wake = wq.wake \/ hasRerun]
-        IN [active |-> TRUE, wq |-> nextWQ]
-    ELSE IF e \in wq.retired[u] THEN
-        LET hasRerun == wq.waiting[u] # NoPri
-            nextWQ == [wq EXCEPT !.retired[u] = @ \ {e}, !.wake = wq.wake \/ hasRerun]
-        IN [active |-> FALSE, wq |-> nextWQ]
     ELSE
-        [active |-> FALSE, wq |-> wq]
+        LET accepted == ~wq.retired[u]
+            hasRerun == wq.waiting[u] # NoPri
+            ovf1 == IF hasRerun THEN wq.inOverflow \cup {u} ELSE wq.inOverflow
+            w1 == [wq EXCEPT
+                    !.running[u] = 0,
+                    !.retired[u] = FALSE,
+                    !.inOverflow = ovf1
+                  ]
+        IN [active |-> accepted, wq |-> WQRefill(w1)]
 
-(* Remove discards unstarted notifications, but retires any active execution *)
-(* so no second worker receives the URI until the retired worker exits.      *)
 WQRemove(wq, uri) ==
-    LET r == wq.running[uri] IN
-    [wq EXCEPT
-        !.waiting[uri] = NoPri,
-        !.running[uri] = 0,
-        !.retired[uri] = IF r # 0 THEN @ \cup {r} ELSE @
-    ]
+    LET w1 == [wq EXCEPT
+                !.waiting[uri] = NoPri,
+                !.inReady = wq.inReady \ {uri},
+                !.inOverflow = wq.inOverflow \ {uri},
+                !.retired[uri] = (wq.running[uri] # 0)
+              ]
+    IN WQRefill(w1)
+
+WQConsumeWake(wq) == [wq EXCEPT !.wake = FALSE]
 
 (***************************************************************************)
 (* 3. Scan Pass Membership (workspace.Membership)                          *)

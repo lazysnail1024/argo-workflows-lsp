@@ -3,11 +3,13 @@ package lsp
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -463,7 +465,8 @@ func (s *session) helmQuery(m message) (bool, error) {
 	chartWS.IncompleteScopes = map[string]bool{}
 	chartWS.Documents = []workspace.Document{callerDoc}
 	chartURIs := map[source.URI]bool{callerDoc.Snapshot.URI(): true}
-	chartBufDeps := map[source.URI]source.Revision{}
+	chartBufDeps := map[source.URI]bufferProof{}
+	chartDiskDeps := map[string]diskFileProof{}
 
 	chart, cErr := workspace.NearestChart(name)
 	if cErr != nil {
@@ -498,11 +501,22 @@ func (s *session) helmQuery(m message) (bool, error) {
 			hasSnap := false
 			if buf, found := s.buffers[other]; found {
 				if buf.unavailable != "" {
+					chartBufDeps[source.URI(other)] = bufferProof{
+						opened:      true,
+						unavailable: true,
+						version:     buf.version,
+						revision:    buf.snapshot.Revision(),
+					}
 					return nil
 				}
 				orig, text, hasSnap = buf.snapshot, buf.snapshot.Text(), true
-				chartBufDeps[source.URI(other)] = buf.snapshot.Revision()
+				chartBufDeps[source.URI(other)] = bufferProof{
+					opened:   true,
+					version:  buf.version,
+					revision: buf.snapshot.Revision(),
+				}
 			} else {
+				infoBefore, statErr := os.Lstat(p)
 				var rErr error
 				text, rErr = workspace.ReadText(ctx, p)
 				if rErr != nil {
@@ -512,9 +526,17 @@ func (s *session) helmQuery(m message) (bool, error) {
 					if strings.Contains(rErr.Error(), "128 MiB") {
 						return rErr
 					}
+					chartBufDeps[source.URI(other)] = bufferProof{opened: false}
+					chartDiskDeps[p] = diskFileProof{exists: false, unreadable: statErr == nil}
 					return nil
 				}
-				chartBufDeps[source.URI(other)] = 0
+				chartBufDeps[source.URI(other)] = bufferProof{opened: false}
+				chartDiskDeps[p] = diskFileProof{
+					exists: true,
+					info:   infoBefore,
+					size:   int64(len(text)),
+					hash:   sha256.Sum256([]byte(text)),
+				}
 			}
 			if !strings.Contains(text, "WorkflowTemplate") {
 				return nil
@@ -573,8 +595,8 @@ func (s *session) helmQuery(m message) (bool, error) {
 	}
 
 	chartResults := analysis.ExternalDefinitions(ctx, chartWS, uri, pos)
-	if len(chartBufDeps) > 0 {
-		s.proofs = append(s.proofs, catalogProof{buffers: chartBufDeps})
+	if len(chartBufDeps) > 0 || len(chartDiskDeps) > 0 {
+		s.proofs = append(s.proofs, catalogProof{buffers: chartBufDeps, diskFiles: chartDiskDeps})
 	}
 
 	var extResults []analysis.Location
@@ -954,6 +976,8 @@ func (s *session) dispatch(m message) (bool, int, error) {
 		if len(p.ContentChanges) == 0 {
 			b.version = p.TextDocument.Version
 			s.buffers[uri] = b
+			maps.DeleteFunc(s.actions, func(_ string, act pendingAction) bool { return act.uri == uri })
+			s.epoch++
 			return false, 0, nil
 		}
 		snap, avail, changes := b.snapshot, b.unavailable == "", make([]source.Change, 0, len(p.ContentChanges))

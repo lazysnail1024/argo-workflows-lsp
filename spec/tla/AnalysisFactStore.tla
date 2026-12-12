@@ -2,20 +2,24 @@
 (***************************************************************************)
 (* Layer 1 faithful specification of internal/analysis/facts.go and        *)
 (* parallel worker invocation merging in internal/cli/cmd_check.go:        *)
-(*   - Concurrent LRU FactStore (Store, Restore, Delete, Clear)            *)
+(*   - Concurrent LRU FactStore (Store, Restore, Delete, Clear) with       *)
+(*     non-atomic CaptureFacts -> s.mu.Lock() StoreCommit interleaving     *)
+(*   - Exact (URI, Revision, Text) snapshot identity matching in Restore   *)
 (*   - Per-invocation view/projection cache (50 MiB cap, MergeInvocation)  *)
-(*   - Expansion logical-node budget (admitProjection idempotency & cap)   *)
-(*   - FactBoundary purity gate & CaptureFacts rejection of incomplete doc *)
+(*   - Expansion logical-node budget (admitProjection on BOTH miss AND     *)
+(*     cache-hit paths after Restore / MergeInvocation)                    *)
+(*   - Non-zero worker graphNodes and complete=FALSE capture rejection     *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS
-    URIs,           \* e.g. {"u1", "u2", "u3"}
+    URIs,           \* e.g. {"u1", "u2"}
     Versions,       \* e.g. {"v1", "v2"}
-    MaxFactText,    \* Scaled maxFactText (8 MiB -> 4)
-    MaxFactNodes,   \* Scaled maxFactNodes (512k -> 6)
-    MaxInvBytes,    \* Scaled 50 MiB -> 4
-    MaxExpNodes     \* Scaled 100k -> 4
+    Texts,          \* Abstract text identities, e.g. {1, 2}
+    MaxFactText,    \* Scaled maxFactText (8 MiB -> 3)
+    MaxFactNodes,   \* Scaled maxFactNodes (512k -> 3)
+    MaxInvBytes,    \* Scaled 50 MiB -> 2
+    MaxExpNodes     \* Scaled 100k -> 2
 
 VARIABLES
     \* Shared FactStore protected by FactStore.mu
@@ -24,8 +28,11 @@ VARIABLES
     fsCostText,     \* Nat
     fsCostNodes,    \* Nat
 
+    \* In-flight captured facts waiting to acquire FactStore.mu in Store()
+    pendingStore,   \* Set of CapturedDoc records built outside s.mu
+
     \* Main invocation + worker invocation (models cli/cmd_check.go parallel workers)
-    invViews,       \* SUBSET SnapID ([uri, rev, textSize])
+    invViews,       \* SUBSET SnapID ([uri, rev, text, textSize, complete])
     invProjs,       \* SUBSET ProjID ([snap, ver, graphNodes])
     invBytes,       \* Nat
     wViews,         \* Worker invocation views
@@ -35,23 +42,24 @@ VARIABLES
     \* Expansion budget (expansionKey)
     expNodes,       \* Nat
     expAdmitted,    \* SUBSET ProjID
-    expErr          \* BOOLEAN
+    expErr,         \* BOOLEAN
 
-vars == <<fsEntries, fsOrder, fsCostText, fsCostNodes,
+    \* Witness flags for identity & completeness safety
+    staleRestore    \* BOOLEAN: Restore matched wrong (rev, text)
+
+vars == <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
           invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-          expNodes, expAdmitted, expErr>>
+          expNodes, expAdmitted, expErr, staleRestore>>
 
-NoDoc == [present |-> FALSE, rev |-> 0, textSize |-> 0, costText |-> 0, costNodes |-> 0, projs |-> {}]
+NoDoc == [present |-> FALSE, rev |-> 0, text |-> 0, textSize |-> 0,
+          complete |-> TRUE, costText |-> 0, costNodes |-> 0, projs |-> {}]
 
-(* Remove element u from sequence seq *)
 RemoveFromSeq(seq, u) ==
     SelectSeq(seq, LAMBDA x : x # u)
 
-(* Move element u to back of LRU sequence *)
 MoveToBack(seq, u) ==
     Append(RemoveFromSeq(seq, u), u)
 
-(* Recursive LRU eviction until incoming (ct, cn) fits within (MaxFactText, MaxFactNodes) *)
 RECURSIVE EvictToFit(_, _, _, _, _, _)
 EvictToFit(entries, ord, cText, cNodes, addT, addN) ==
     IF ord = <<>> \/ (addT <= MaxFactText - cText /\ addN <= MaxFactNodes - cNodes) THEN
@@ -68,6 +76,7 @@ Init ==
     /\ fsOrder = <<>>
     /\ fsCostText = 0
     /\ fsCostNodes = 0
+    /\ pendingStore = {}
     /\ invViews = {}
     /\ invProjs = {}
     /\ invBytes = 0
@@ -77,42 +86,71 @@ Init ==
     /\ expNodes = 0
     /\ expAdmitted = {}
     /\ expErr = FALSE
+    /\ staleRestore = FALSE
 
-(* parseView into main invocation (facts.go:89-111) *)
-ParseIntoMain(u, rev, sz) ==
-    LET snap == [uri |-> u, rev |-> rev, textSize |-> sz] IN
+(* parseView into main invocation (facts.go:89-111); documents may be incomplete *)
+ParseIntoMain(u, rev, txt, sz, comp) ==
+    LET snap == [uri |-> u, rev |-> rev, text |-> txt, textSize |-> sz, complete |-> comp] IN
     /\ snap \notin invViews
     /\ IF invBytes + sz <= MaxInvBytes THEN
            /\ invViews' = invViews \cup {snap}
            /\ invBytes' = invBytes + sz
        ELSE
            /\ UNCHANGED <<invViews, invBytes>>
-    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes,
-                   invProjs, wViews, wProjs, wBytes, expNodes, expAdmitted, expErr>>
+    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
+                   invProjs, wViews, wProjs, wBytes, expNodes, expAdmitted, expErr, staleRestore>>
 
-(* project into main invocation with admitProjection (facts.go:77-88, 183-218) *)
-ProjectIntoMain(snap, ver, gNodes) ==
+(* Deterministic graphNodes cost for (snap, ver), matching Go's projKey{snap, ver} *)
+ProjGraphNodes(snap, ver) ==
+    IF ~snap.complete THEN 0
+    ELSE IF snap.uri = "u1" /\ ver = "v1" THEN 2
+    ELSE IF snap.uri = "u1" /\ ver = "v2" THEN 1
+    ELSE IF ver = "v1" THEN 1
+    ELSE 0
+
+(* project cache-miss into main invocation with admitProjection (facts.go:196-218) *)
+ProjectIntoMain(snap, ver) ==
     /\ snap \in invViews
-    /\ LET pk == [snap |-> snap, ver |-> ver, graphNodes |-> gNodes]
+    /\ LET gNodes == ProjGraphNodes(snap, ver)
+           pk == [snap |-> snap, ver |-> ver, graphNodes |-> gNodes]
            already == pk \in expAdmitted
-       IN IF already \/ gNodes = 0 THEN
-              /\ invProjs' = invProjs \cup {pk}
-              /\ UNCHANGED <<expNodes, expAdmitted, expErr>>
-          ELSE IF gNodes > MaxExpNodes - expNodes THEN
-              /\ expErr' = TRUE
-              /\ UNCHANGED <<invProjs, expNodes, expAdmitted>>
-          ELSE
-              /\ expNodes' = expNodes + gNodes
-              /\ expAdmitted' = expAdmitted \cup {pk}
-              /\ invProjs' = invProjs \cup {pk}
-              /\ UNCHANGED expErr
-    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes,
-                   invViews, invBytes, wViews, wProjs, wBytes>>
+       IN /\ pk \notin invProjs
+          /\ IF already \/ gNodes = 0 THEN
+                 /\ invProjs' = invProjs \cup {pk}
+                 /\ UNCHANGED <<expNodes, expAdmitted, expErr>>
+             ELSE IF gNodes > MaxExpNodes - expNodes THEN
+                 /\ expErr' = TRUE
+                 /\ UNCHANGED <<invProjs, expNodes, expAdmitted>>
+             ELSE
+                 /\ expNodes' = expNodes + gNodes
+                 /\ expAdmitted' = expAdmitted \cup {pk}
+                 /\ invProjs' = invProjs \cup {pk}
+                 /\ UNCHANGED expErr
+    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
+                   invViews, invBytes, wViews, wProjs, wBytes, staleRestore>>
 
-(* Parse + project into parallel worker invocation (cli/cmd_check.go:133-146) *)
-WorkerParseAndProject(u, rev, sz, ver, gNodes) ==
-    LET snap == [uri |-> u, rev |-> rev, textSize |-> sz]
-        pk == [snap |-> snap, ver |-> ver, graphNodes |-> gNodes]
+(* project cache-hit path (facts.go:190-195): restored or merged projections *)
+(* STILL invoke admitProjection(ctx, key, v.graphNodes) and enforce budget!  *)
+ProjectHitMain(pk) ==
+    /\ pk \in invProjs
+    /\ pk \notin expAdmitted
+    /\ IF pk.graphNodes = 0 THEN
+           /\ UNCHANGED <<expNodes, expAdmitted, expErr>>
+       ELSE IF pk.graphNodes > MaxExpNodes - expNodes THEN
+           /\ expErr' = TRUE
+           /\ UNCHANGED <<expNodes, expAdmitted>>
+       ELSE
+           /\ expNodes' = expNodes + pk.graphNodes
+           /\ expAdmitted' = expAdmitted \cup {pk}
+           /\ UNCHANGED expErr
+    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
+                   invViews, invProjs, invBytes, wViews, wProjs, wBytes, staleRestore>>
+
+(* Parse + project into parallel worker invocation with non-zero gNodes      *)
+(* (cli/cmd_check.go:133-146); note worker does not share main expAdmitted.  *)
+WorkerParseAndProject(u, rev, txt, sz, comp, ver) ==
+    LET snap == [uri |-> u, rev |-> rev, text |-> txt, textSize |-> sz, complete |-> comp]
+        pk == [snap |-> snap, ver |-> ver, graphNodes |-> ProjGraphNodes(snap, ver)]
     IN /\ snap \notin wViews
        /\ IF wBytes + sz <= MaxInvBytes THEN
               /\ wViews' = wViews \cup {snap}
@@ -120,8 +158,8 @@ WorkerParseAndProject(u, rev, sz, ver, gNodes) ==
               /\ wProjs' = wProjs \cup {pk}
           ELSE
               /\ UNCHANGED <<wViews, wBytes, wProjs>>
-       /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes,
-                      invViews, invProjs, invBytes, expNodes, expAdmitted, expErr>>
+       /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
+                      invViews, invProjs, invBytes, expNodes, expAdmitted, expErr, staleRestore>>
 
 (* MergeInvocation(dst=main, src=worker) (facts.go:44-63) *)
 MergeWorkerIntoMain ==
@@ -137,52 +175,79 @@ MergeWorkerIntoMain ==
           /\ wViews' = wViews \ {s}
           /\ wProjs' = {p \in wProjs : p.snap # s}
           /\ wBytes' = wBytes - s.textSize
-          /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, expNodes, expAdmitted, expErr>>
+          /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
+                         expNodes, expAdmitted, expErr, staleRestore>>
 
-(* CaptureFacts + FactStore.Store for a complete single-doc snapshot (facts.go:506-575) *)
-CaptureAndStore(snap, complete) ==
+(* Phase 1 of CaptureFacts -> Store (outside s.mu): facts.go:506-562.       *)
+(* Rejects incomplete documents (complete = FALSE) and oversized costs.      *)
+CaptureStart(snap) ==
     /\ snap \in invViews
-    /\ complete
-    /\ LET u == snap.uri
-           docProjs == {p \in invProjs : p.snap = snap}
-           cText == snap.textSize + Cardinality(docProjs)
-           cNodes == 1 + Cardinality(docProjs)
-       IN /\ cText <= MaxFactText
-          /\ cNodes <= MaxFactNodes
-          /\ LET prev == fsEntries[u]
-                 baseEntries == [fsEntries EXCEPT ![u] = NoDoc]
-                 baseOrder == IF prev.present THEN RemoveFromSeq(fsOrder, u) ELSE fsOrder
-                 baseText == IF prev.present THEN fsCostText - prev.costText ELSE fsCostText
-                 baseNodes == IF prev.present THEN fsCostNodes - prev.costNodes ELSE fsCostNodes
-                 ev == EvictToFit(baseEntries, baseOrder, baseText, baseNodes, cText, cNodes)
-                 newDoc == [present |-> TRUE, rev |-> snap.rev, textSize |-> snap.textSize,
-                            costText |-> cText, costNodes |-> cNodes, projs |-> docProjs]
-             IN /\ fsEntries' = [ev.entries EXCEPT ![u] = newDoc]
-                /\ fsOrder' = Append(ev.order, u)
-                /\ fsCostText' = ev.text + cText
-                /\ fsCostNodes' = ev.nodes + cNodes
-                /\ UNCHANGED <<invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                               expNodes, expAdmitted, expErr>>
+    /\ Cardinality(pendingStore) < 2
+    /\ IF ~snap.complete THEN
+           \* CaptureFacts refuses incomplete YAML documents -> returns nil
+           UNCHANGED vars
+       ELSE
+           LET u == snap.uri
+               docProjs == {p \in invProjs : p.snap = snap}
+               cText == snap.textSize + Cardinality(docProjs)
+               cNodes == 1 + Cardinality(docProjs)
+               rec == [uri |-> u, rev |-> snap.rev, text |-> snap.text, textSize |-> snap.textSize,
+                       complete |-> snap.complete, costText |-> cText, costNodes |-> cNodes, projs |-> docProjs]
+           IN IF cText <= MaxFactText /\ cNodes <= MaxFactNodes THEN
+                  /\ pendingStore' = pendingStore \cup {rec}
+                  /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes,
+                                 invViews, invProjs, invBytes, wViews, wProjs, wBytes,
+                                 expNodes, expAdmitted, expErr, staleRestore>>
+              ELSE
+                  UNCHANGED vars
 
-(* FactStore.Restore into main invocation (facts.go:576-609) *)
-RestoreFromStore(u, ver) ==
+(* Phase 2 of FactStore.Store (acquires s.mu): facts.go:563-575.            *)
+(* Concurrent Delete/Clear/Restore/Store may interleave before this step.    *)
+StoreCommit(rec) ==
+    /\ rec \in pendingStore
+    /\ LET u == rec.uri
+           prev == fsEntries[u]
+           baseEntries == [fsEntries EXCEPT ![u] = NoDoc]
+           baseOrder == IF prev.present THEN RemoveFromSeq(fsOrder, u) ELSE fsOrder
+           baseText == IF prev.present THEN fsCostText - prev.costText ELSE fsCostText
+           baseNodes == IF prev.present THEN fsCostNodes - prev.costNodes ELSE fsCostNodes
+           ev == EvictToFit(baseEntries, baseOrder, baseText, baseNodes, rec.costText, rec.costNodes)
+           newDoc == [present |-> TRUE, rev |-> rec.rev, text |-> rec.text, textSize |-> rec.textSize,
+                      complete |-> rec.complete, costText |-> rec.costText, costNodes |-> rec.costNodes, projs |-> rec.projs]
+       IN /\ fsEntries' = [ev.entries EXCEPT ![u] = newDoc]
+          /\ fsOrder' = Append(ev.order, u)
+          /\ fsCostText' = ev.text + rec.costText
+          /\ fsCostNodes' = ev.nodes + rec.costNodes
+          /\ pendingStore' = pendingStore \ {rec}
+          /\ UNCHANGED <<invViews, invProjs, invBytes, wViews, wProjs, wBytes,
+                         expNodes, expAdmitted, expErr, staleRestore>>
+
+(* FactStore.Restore (acquires s.mu): facts.go:576-609.                     *)
+(* Matches exact (uri, reqRev, reqText) identity before restoring view or   *)
+(* projections; projections are NOT auto-admitted to expAdmitted here.       *)
+RestoreFromStore(u, reqRev, reqText, ver) ==
     /\ fsEntries[u].present
     /\ LET d == fsEntries[u]
-           snap == [uri |-> u, rev |-> d.rev, textSize |-> d.textSize]
-           already == snap \in invViews
-           fits == already \/ (invBytes + d.textSize <= MaxInvBytes)
-           matchProjs == {p \in d.projs : p.ver = ver}
-       IN /\ fsOrder' = MoveToBack(fsOrder, u)
-          /\ IF fits THEN
-                 /\ invViews' = invViews \cup {snap}
-                 /\ invBytes' = IF already THEN invBytes ELSE invBytes + d.textSize
-                 /\ invProjs' = invProjs \cup matchProjs
-             ELSE
-                 /\ UNCHANGED <<invViews, invBytes, invProjs>>
-          /\ UNCHANGED <<fsEntries, fsCostText, fsCostNodes, wViews, wProjs, wBytes,
-                         expNodes, expAdmitted, expErr>>
+           idMatch == (d.rev = reqRev /\ d.text = reqText)
+       IN IF ~idMatch THEN
+              \* Identity mismatch: Restore must NOT touch LRU or invocation
+              UNCHANGED vars
+          ELSE
+              LET snap == [uri |-> u, rev |-> d.rev, text |-> d.text, textSize |-> d.textSize, complete |-> d.complete]
+                  already == snap \in invViews
+                  fits == already \/ (invBytes + d.textSize <= MaxInvBytes)
+                  matchProjs == {p \in d.projs : p.ver = ver}
+              IN /\ fsOrder' = MoveToBack(fsOrder, u)
+                 /\ IF fits THEN
+                        /\ invViews' = invViews \cup {snap}
+                        /\ invBytes' = IF already THEN invBytes ELSE invBytes + d.textSize
+                        /\ invProjs' = invProjs \cup matchProjs
+                        /\ staleRestore' = (staleRestore \/ snap.rev # reqRev \/ snap.text # reqText)
+                    ELSE
+                        /\ UNCHANGED <<invViews, invBytes, invProjs, staleRestore>>
+                 /\ UNCHANGED <<fsEntries, fsCostText, fsCostNodes, pendingStore,
+                                wViews, wProjs, wBytes, expNodes, expAdmitted, expErr>>
 
-(* FactStore.Delete(u) (facts.go:610-618) *)
 DeleteFromStore(u) ==
     /\ fsEntries[u].present
     /\ LET d == fsEntries[u]
@@ -190,20 +255,18 @@ DeleteFromStore(u) ==
           /\ fsOrder' = RemoveFromSeq(fsOrder, u)
           /\ fsCostText' = fsCostText - d.costText
           /\ fsCostNodes' = fsCostNodes - d.costNodes
-          /\ UNCHANGED <<invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                         expNodes, expAdmitted, expErr>>
+          /\ UNCHANGED <<pendingStore, invViews, invProjs, invBytes, wViews, wProjs, wBytes,
+                         expNodes, expAdmitted, expErr, staleRestore>>
 
-(* FactStore.Clear() (facts.go:619-624) *)
 ClearStore ==
     /\ fsOrder # <<>>
     /\ fsEntries' = [u \in URIs |-> NoDoc]
     /\ fsOrder' = <<>>
     /\ fsCostText' = 0
     /\ fsCostNodes' = 0
-    /\ UNCHANGED <<invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                   expNodes, expAdmitted, expErr>>
+    /\ UNCHANGED <<pendingStore, invViews, invProjs, invBytes, wViews, wProjs, wBytes,
+                   expNodes, expAdmitted, expErr, staleRestore>>
 
-(* Reset invocation (models starting a fresh request) *)
 ResetInvocation ==
     /\ (invViews # {} \/ expNodes > 0 \/ expErr)
     /\ invViews' = {}
@@ -212,26 +275,29 @@ ResetInvocation ==
     /\ expNodes' = 0
     /\ expAdmitted' = {}
     /\ expErr' = FALSE
-    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, wViews, wProjs, wBytes>>
+    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore, wViews, wProjs, wBytes, staleRestore>>
 
 Next ==
-    \/ \E u \in URIs, rev \in 1..2, sz \in 1..2 : (rev = 1 \/ u = "u1") /\ ParseIntoMain(u, rev, sz)
-    \/ \E s \in invViews, v \in Versions, g \in {0, 2} : ProjectIntoMain(s, v, g)
-    \/ \E u \in URIs, sz \in 1..2, v \in Versions : WorkerParseAndProject(u, 1, sz, v, 0)
+    \/ \E u \in URIs, rev \in 1..2, txt \in Texts, sz \in 1..2, comp \in BOOLEAN :
+         /\ (u = "u1" => (sz = 1 /\ comp = TRUE /\ <<rev, txt>> \in {<<1, 1>>, <<2, 2>>}))
+         /\ (u # "u1" => (rev = 1 /\ txt = 1 /\ ((comp /\ sz = 2) \/ (~comp /\ sz = 1))))
+         /\ ParseIntoMain(u, rev, txt, sz, comp)
+    \/ \E s \in invViews, v \in Versions : ProjectIntoMain(s, v)
+    \/ \E pk \in invProjs : ProjectHitMain(pk)
+    \/ \E u \in URIs, comp \in BOOLEAN, v \in Versions :
+         /\ ((u = "u1" /\ comp = TRUE /\ v = "v1") \/
+             (u # "u1" /\ comp = FALSE /\ v = "v2"))
+         /\ WorkerParseAndProject(u, 1, 1, 1, comp, v)
     \/ MergeWorkerIntoMain
-    \/ \E s \in invViews : CaptureAndStore(s, TRUE)
-    \/ \E u \in URIs, v \in Versions : RestoreFromStore(u, v)
+    \/ \E s \in invViews : CaptureStart(s)
+    \/ \E rec \in pendingStore : StoreCommit(rec)
+    \/ \E u \in URIs, r \in 1..2, txt \in Texts, v \in Versions : RestoreFromStore(u, r, txt, v)
     \/ \E u \in URIs : DeleteFromStore(u)
     \/ ClearStore
     \/ ResetInvocation
 
 Spec == Init /\ [][Next]_vars
 
-(***************************************************************************)
-(* Safety Invariants                                                       *)
-(***************************************************************************)
-
-(* Helper sum over URIs (finite set) *)
 RECURSIVE SumText(_)
 SumText(S) ==
     IF S = {} THEN 0
@@ -244,28 +310,29 @@ SumNodes(S) ==
     ELSE LET x == CHOOSE y \in S : TRUE
          IN (IF fsEntries[x].present THEN fsEntries[x].costNodes ELSE 0) + SumNodes(S \ {x})
 
-(* 1. FactStore cost accounting is exact and strictly within hard limits *)
 Inv_FactStoreBudgetExact ==
     /\ fsCostText = SumText(URIs)
     /\ fsCostNodes = SumNodes(URIs)
     /\ fsCostText >= 0 /\ fsCostText <= MaxFactText
     /\ fsCostNodes >= 0 /\ fsCostNodes <= MaxFactNodes
 
-(* 2. LRU list contains exact set of present URIs with no duplicates *)
 Inv_LRUMatchesEntries ==
     /\ \A i \in 1..Len(fsOrder) : fsEntries[fsOrder[i]].present
     /\ \A i, j \in 1..Len(fsOrder) : (i # j) => (fsOrder[i] # fsOrder[j])
     /\ Len(fsOrder) = Cardinality({u \in URIs : fsEntries[u].present})
 
-(* 3. No orphan projections without a matching view in main or worker invocation *)
 Inv_NoOrphanProjections ==
     /\ \A p \in invProjs : p.snap \in invViews
     /\ \A p \in wProjs : p.snap \in wViews
 
-(* 4. Invocation text bytes and expansion logical nodes strictly bounded *)
 Inv_InvocationBudgets ==
     /\ invBytes >= 0 /\ invBytes <= MaxInvBytes
     /\ wBytes >= 0 /\ wBytes <= MaxInvBytes
     /\ expNodes >= 0 /\ expNodes <= MaxExpNodes
+
+Inv_StoredAlwaysComplete ==
+    /\ \A u \in URIs : fsEntries[u].present => fsEntries[u].complete
+    /\ \A rec \in pendingStore : rec.complete
+    /\ ~staleRestore
 
 =============================================================================

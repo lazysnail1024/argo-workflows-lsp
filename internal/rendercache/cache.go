@@ -49,6 +49,7 @@ type (
 		DirectoryIdentity string `json:"directoryIdentity"`
 		CreatedAt         string `json:"createdAt"`
 		Sealed            bool   `json:"sealed"`
+		Deleting          bool   `json:"deleting,omitempty"`
 		Files             []File `json:"files"`
 	}
 	fileState struct {
@@ -72,11 +73,14 @@ type (
 		cacheInfo, productInfo, baseInfo fs.FileInfo
 	}
 	inspected struct {
-		entry  Entry
-		root   *os.Root
-		info   fs.FileInfo
-		marker fileState
-		files  []fileState
+		entry    Entry
+		metadata manifest
+		root     *os.Root
+		info     fs.FileInfo
+		marker   fileState
+		files    []fileState
+		temps    []fileState
+		emptyDir bool
 	}
 )
 
@@ -499,6 +503,44 @@ func (s *Store) Seal() error {
 	}
 	return nil
 }
+func (s *Store) Read(name string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return nil, err
+	}
+	st, ok := s.files[name]
+	if !ok {
+		return nil, fmt.Errorf("artifact %q has not been written to this cache store", name)
+	}
+	if _, err := verifyFile(s.root, st.record, st.info); err != nil {
+		return nil, err
+	}
+	f, err := openRegular(s.root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !regular(opened) || !os.SameFile(st.info, opened) || opened.Size() != st.record.Size {
+		return nil, fmt.Errorf("artifact file changed while reading: %s", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, st.record.Size+1))
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if int64(len(data)) != st.record.Size || hex.EncodeToString(sum[:]) != st.record.SHA256 {
+		return nil, fmt.Errorf("artifact content changed while reading: %s", name)
+	}
+	if err := s.check(); err != nil {
+		return nil, err
+	}
+	if _, err := verifyFile(s.root, st.record, st.info); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -508,12 +550,12 @@ func (s *Store) Close() error {
 	s.closed = true
 	return errors.Join(s.root.Close(), s.ns.close())
 }
-func readManifest(root *os.Root) (manifest, fileState, error) {
-	info, se := root.Lstat(MarkerName)
+func readManifestFile(root *os.Root, fileName string) (manifest, fileState, error) {
+	info, se := root.Lstat(fileName)
 	if se != nil || !regular(info) || info.Size() <= 0 || info.Size() > maxMarker {
 		return manifest{}, fileState{}, errors.New("cache ownership marker is missing or not a bounded regular file")
 	}
-	f, err := openRegular(root, MarkerName)
+	f, err := openRegular(root, fileName)
 	if err != nil {
 		return manifest{}, fileState{}, err
 	}
@@ -537,12 +579,103 @@ func readManifest(root *os.Root) (manifest, fileState, error) {
 		return manifest{}, fileState{}, errors.New("cache marker contains trailing data")
 	}
 	sum := sha256.Sum256(data)
-	record := File{Name: MarkerName, Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:]), Mode: uint32(opened.Mode())}
+	record := File{Name: fileName, Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:]), Mode: uint32(opened.Mode())}
 	verified, err := verifyFile(root, record, opened)
 	if err != nil {
 		return manifest{}, fileState{}, err
 	}
 	return result, fileState{record, verified}, nil
+}
+func readManifest(root *os.Root) (manifest, fileState, error) {
+	return readManifestFile(root, MarkerName)
+}
+func isOwnedTempManifest(root *os.Root, entryName, nonce, dir, identity string) (manifest, fileState, bool) {
+	tempNonce, ok := strings.CutPrefix(entryName, ".write-")
+	if !ok || !hexValid(tempNonce, 16) {
+		return manifest{}, fileState{}, false
+	}
+	m, st, err := readManifestFile(root, entryName)
+	if err != nil {
+		return manifest{}, fileState{}, false
+	}
+	if _, tErr := time.Parse(time.RFC3339Nano, m.CreatedAt); tErr != nil {
+		return manifest{}, fileState{}, false
+	}
+	if m.SchemaVersion != 1 || m.Product != product || m.Nonce != nonce || m.Directory != dir || m.DirectoryIdentity != identity || len(m.Files) > len(artifactNames) {
+		return manifest{}, fileState{}, false
+	}
+	return m, st, true
+}
+func replaceManifest(n *namespace, name string, root *os.Root, dirInfo fs.FileInfo, prev fileState, next manifest) (fileState, error) {
+	checkPlacement := func() error {
+		return cmp.Or(n.check(), sameDirectory(n.base, name, dirInfo))
+	}
+	if err := checkPlacement(); err != nil {
+		return fileState{}, err
+	}
+	if _, err := verifyFile(root, prev.record, prev.info); err != nil {
+		return fileState{}, err
+	}
+	raw, err := json.Marshal(next)
+	if err != nil {
+		return fileState{}, err
+	}
+	data := append(raw, '\n')
+	nonce, err := randomNonce()
+	if err != nil {
+		return fileState{}, err
+	}
+	temp := ".write-" + nonce
+	f, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fileState{}, err
+	}
+	info, infoErr := f.Stat()
+	committed := false
+	defer func() {
+		f.Close()
+		if !committed {
+			cur, e := root.Lstat(temp)
+			if e == nil && regular(cur) && info != nil && os.SameFile(info, cur) {
+				_ = root.Remove(temp)
+			}
+		}
+	}()
+	if infoErr != nil {
+		return fileState{}, infoErr
+	}
+	if _, err := io.Copy(f, bytes.NewReader(data)); err != nil {
+		return fileState{}, err
+	}
+	if err := f.Sync(); err != nil {
+		return fileState{}, err
+	}
+	info, err = f.Stat()
+	if err != nil {
+		return fileState{}, err
+	}
+	if err := cmp.Or(f.Close(), checkPlacement()); err != nil {
+		return fileState{}, err
+	}
+	sum := sha256.Sum256(data)
+	sumHex := hex.EncodeToString(sum[:])
+	if _, err := verifyFile(root, prev.record, prev.info); err != nil {
+		return fileState{}, err
+	}
+	tempRecord := File{Name: temp, Size: int64(len(data)), SHA256: sumHex, Mode: uint32(info.Mode())}
+	if _, err := verifyFile(root, tempRecord, info); err != nil {
+		return fileState{}, err
+	}
+	if err := root.Rename(temp, MarkerName); err != nil {
+		return fileState{}, err
+	}
+	record := File{Name: MarkerName, Size: int64(len(data)), SHA256: sumHex, Mode: uint32(info.Mode())}
+	verified, err := verifyFile(root, record, info)
+	if err != nil {
+		return fileState{}, err
+	}
+	committed = true
+	return fileState{record, verified}, nil
 }
 func inspect(n *namespace, name string) (inspected, error) {
 	result := inspected{entry: Entry{Directory: filepath.Join(n.directory, name)}}
@@ -564,20 +697,58 @@ func inspect(n *namespace, name string) (inspected, error) {
 	if err != nil {
 		return result, err
 	}
-	metadata, marker, err := readManifest(result.root)
-	if err != nil {
-		return result, err
-	}
 	_, identity, err := directoryInfo(result.root)
 	if err != nil {
 		return result, err
 	}
+	entries, err := namesIn(result.root, len(artifactNames)+4)
+	if err != nil {
+		return result, err
+	}
+	if len(entries) == 0 {
+		if err := cmp.Or(n.check(), sameDirectory(n.base, name, result.info)); err != nil {
+			return result, err
+		}
+		result.emptyDir = true
+		result.entry.Owned = true
+		keep = true
+		return result, nil
+	}
+	metadata, marker, err := readManifest(result.root)
+	if err != nil {
+		return result, err
+	}
 	_, tErr := time.Parse(time.RFC3339Nano, metadata.CreatedAt)
-	if metadata.SchemaVersion != 1 || metadata.Product != product || !metadata.Sealed || metadata.Nonce != nonce || metadata.Directory != result.entry.Directory || metadata.DirectoryIdentity != identity || tErr != nil || len(metadata.Files) > len(artifactNames) {
+	if metadata.SchemaVersion != 1 || metadata.Product != product || metadata.Nonce != nonce || metadata.Directory != result.entry.Directory || metadata.DirectoryIdentity != identity || tErr != nil || len(metadata.Files) > len(artifactNames) {
 		return result, errors.New("cache marker is invalid, unsealed or mismatched")
 	}
+	// Classify owned orphan manifest temp files (from crash during Seal or Remove atomic rename).
+	tempFiles := map[string]bool{}
+	var sealedTemp *manifest
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".write-") {
+			tm, st, valid := isOwnedTempManifest(result.root, e.Name(), nonce, result.entry.Directory, identity)
+			if !valid {
+				return result, fmt.Errorf("cache contains an unowned or nonregular file: %s", e.Name())
+			}
+			tempFiles[e.Name()] = true
+			result.temps = append(result.temps, st)
+			if tm.Sealed && sealedTemp == nil {
+				tmCopy := tm
+				sealedTemp = &tmCopy
+			}
+		}
+	}
+	effective := metadata
+	if !metadata.Sealed {
+		if sealedTemp == nil {
+			return result, errors.New("cache marker is invalid, unsealed or mismatched")
+		}
+		effective = *sealedTemp
+	}
 	seen, total := map[string]bool{}, int64(0)
-	for _, r := range metadata.Files {
+	presentArtifacts := map[string]bool{}
+	for _, r := range effective.Files {
 		if !artifactNames[r.Name] || seen[r.Name] || r.Size < 0 || r.Size > maxFileBytes || !hexValid(r.SHA256, sha256.Size) {
 			return result, errors.New("cache inventory contains an invalid or repeated artifact")
 		}
@@ -587,17 +758,41 @@ func inspect(n *namespace, name string) (inspected, error) {
 		}
 		verified, vErr := verifyFile(result.root, r, nil)
 		if vErr != nil {
+			if effective.Deleting && errors.Is(vErr, fs.ErrNotExist) {
+				continue
+			}
 			return result, vErr
 		}
+		presentArtifacts[r.Name] = true
 		result.files = append(result.files, fileState{r, verified})
 	}
 	if _, err := verifyFile(result.root, marker.record, marker.info); err != nil {
 		return result, err
 	}
-	if err := cmp.Or(exactNames(result.root, metadata.Files), n.check(), sameDirectory(n.base, name, result.info)); err != nil {
+	// Verify every entry in the directory is either MarkerName, an owned verified temp manifest, or a verified listed artifact.
+	entriesAfter, err := namesIn(result.root, len(artifactNames)+len(tempFiles)+1)
+	if err != nil {
 		return result, err
 	}
-	result.entry.Owned, result.entry.Files, result.entry.CreatedAt, result.marker = true, metadata.Files, metadata.CreatedAt, marker
+	expectedCount := 1 + len(presentArtifacts) + len(tempFiles)
+	if len(entriesAfter) != expectedCount {
+		return result, errors.New("cache contains missing or extra files")
+	}
+	for _, e := range entriesAfter {
+		en := e.Name()
+		if en != MarkerName && !presentArtifacts[en] && !tempFiles[en] {
+			return result, fmt.Errorf("cache contains an unowned or nonregular file: %s", en)
+		}
+		info, e2 := result.root.Lstat(en)
+		if e2 != nil || !regular(info) {
+			return result, fmt.Errorf("cache contains an unowned or nonregular file: %s", en)
+		}
+	}
+	if err := cmp.Or(n.check(), sameDirectory(n.base, name, result.info)); err != nil {
+		return result, err
+	}
+	result.metadata = effective
+	result.entry.Owned, result.entry.Files, result.entry.CreatedAt, result.marker = true, effective.Files, effective.CreatedAt, marker
 	keep = true
 	return result, nil
 }
@@ -648,7 +843,38 @@ func Remove(directory string) error {
 	checkPlacement := func() error {
 		return cmp.Or(n.check(), sameDirectory(n.base, name, value.info))
 	}
-	for _, st := range append(value.files, value.marker) {
+	if value.emptyDir {
+		if err := checkPlacement(); err != nil {
+			return err
+		}
+		entries, e := namesIn(value.root, 1)
+		if e != nil || len(entries) != 0 {
+			return errors.New("cache directory changed during removal; unlisted entries were preserved")
+		}
+		if err := value.root.Close(); err != nil {
+			return err
+		}
+		if err := checkPlacement(); err != nil {
+			return err
+		}
+		return n.base.Remove(name)
+	}
+	if !value.metadata.Deleting {
+		deleting := value.metadata
+		deleting.Sealed = true
+		deleting.Deleting = true
+		updated, err := replaceManifest(n, name, value.root, value.info, value.marker, deleting)
+		if err != nil {
+			return err
+		}
+		value.marker = updated
+		value.metadata = deleting
+	}
+	toRemove := make([]fileState, 0, len(value.temps)+len(value.files)+1)
+	toRemove = append(toRemove, value.temps...)
+	toRemove = append(toRemove, value.files...)
+	toRemove = append(toRemove, value.marker)
+	for _, st := range toRemove {
 		if err := checkPlacement(); err != nil {
 			return err
 		}

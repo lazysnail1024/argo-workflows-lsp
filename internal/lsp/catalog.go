@@ -84,8 +84,51 @@ func (c *catalog) valid(p []catalogProof) bool {
 func (c *catalog) scopeReady(r, t string) bool {
 	return lockVal(&c.mu, func() bool { return c.scopeReadyLocked(c.roots[r], t) })
 }
+func (c *catalog) emitTraceLocked(op string, uri source.URI, worker string, r *catalogRoot) {
+	if c.traceHook == nil || c.traceHook.onEvent == nil {
+		return
+	}
+	ev := catalogTraceEvent{
+		Op:            op,
+		URI:           uri,
+		Worker:        worker,
+		QueryFilesLen: len(c.queryFiles),
+	}
+	if r == nil {
+		for _, rr := range c.roots {
+			r = rr
+			break
+		}
+	}
+	if r != nil {
+		tid := c.traceHook.targetID
+		ev.Known = r.known
+		ev.Unknown = r.unknown
+		ev.Pending = r.pending
+		ev.Members = r.members[tid]
+		ev.UnreadyTarget = r.unready[tid]
+		ev.UnreadyNoTarget = r.unready[""]
+		ev.ScopeReady = c.scopeReadyLocked(r, tid)
+	}
+	c.traceHook.onEvent(ev)
+}
+
+func (c *catalog) traceWorkerName(j shared.WorkTicket) string {
+	if c.traceHook != nil && c.traceHook.workerName != nil {
+		return c.traceHook.workerName(j)
+	}
+	return ""
+}
+
 func (c *catalog) complete(j shared.WorkTicket) {
-	c.locked(func() { c.queue.Complete(j); c.refreshReadiness(j.URI) })
+	if c.traceHook != nil && c.traceHook.beforeComplete != nil {
+		c.traceHook.beforeComplete(j)
+	}
+	c.locked(func() {
+		c.queue.Complete(j)
+		c.refreshReadiness(j.URI)
+		c.emitTraceLocked("workerComplete", j.URI, c.traceWorkerName(j), nil)
+	})
 }
 func (c *catalog) retainFacts(f *analysis.Facts, p []catalogProof) {
 	c.locked(func() {
@@ -114,6 +157,7 @@ func (c *catalog) addFile(u source.URI, f *catalogFile) {
 	f.querySlot = len(c.queryFiles)
 	c.queryFiles = append(c.queryFiles, u)
 	c.files[u] = f
+	c.queryEpoch++
 }
 
 func (st catalogReadiness) add(delta int) {
@@ -273,6 +317,7 @@ func (c *catalog) syncInputs(s *session, m message) {
 				if f.blocked {
 					f.stamp++
 					f.problem = b.unavailable
+					c.queryEpoch++
 					c.queue.Remove(uri)
 					c.removeFacts(uri)
 					c.refreshReadiness(uri)
@@ -326,6 +371,7 @@ func (c *catalog) mark(uri source.URI, pri shared.Priority, inv bool) {
 		if inv {
 			f.stamp++
 			f.observed = false
+			c.queryEpoch++
 			c.invalidate(uri, f)
 			if r != nil {
 				r.complete, r.reported = false, false
@@ -338,6 +384,7 @@ func (c *catalog) mark(uri source.URI, pri shared.Priority, inv bool) {
 			}
 			if err := c.queue.Put(shared.Job{URI: uri, Priority: jobPri}); err != nil {
 				f.problem = err.Error()
+				c.queryEpoch++
 			}
 		}
 	}
@@ -462,9 +509,13 @@ func (c *catalog) process(job shared.WorkTicket) {
 	ctx = trace.Context(ctx)
 	defer func() { trace.Done(); trace.Finish("finished") }()
 
+	worker := c.traceWorkerName(job)
 	failFile := func(err error) {
 		if err != nil {
 			c.finishFile(uri, f, stamp, epoch, err)
+			if c.traceHook != nil {
+				c.locked(func() { c.emitTraceLocked("workerFail", uri, worker, r) })
+			}
 		}
 	}
 
@@ -503,8 +554,9 @@ func (c *catalog) process(job shared.WorkTicket) {
 			f.target = sel.Target
 			c.refreshReadiness(uri)
 		}
+		c.emitTraceLocked("workerSetTarget", uri, worker, r)
 	})
-	read, err := c.readSnapshot(ctx, uri)
+	read, err := c.readSnapshotTraced(ctx, uri, worker)
 	if err != nil {
 		failFile(err)
 		return
@@ -528,6 +580,7 @@ func (c *catalog) process(job shared.WorkTicket) {
 		}
 		if ticket, err = c.index.Begin(uri, index.Scope(doc.Target.ID), snap.Revision()); err == nil {
 			f.invalidated = true
+			c.queryEpoch++
 			if unchanged {
 				if change, err = c.index.Reuse(ticket); err == nil {
 					reused = true
@@ -537,6 +590,7 @@ func (c *catalog) process(job shared.WorkTicket) {
 			}
 		}
 		c.refreshReadiness(uri)
+		c.emitTraceLocked("workerIndexBegin", uri, worker, r)
 	})
 	if stopped {
 		return
@@ -556,9 +610,17 @@ func (c *catalog) process(job shared.WorkTicket) {
 	c.locked(func() {
 		defer c.refreshReadiness(uri)
 		if c.stale(uri, f, r, stamp, epoch) {
+			c.refreshReadiness(uri)
+			c.emitTraceLocked("workerCommit", uri, worker, r)
 			return
 		}
-		fail := func(msg string) { f.problem, r.complete = msg, false; wakeChan(c.events) }
+		fail := func(msg string) {
+			f.problem, r.complete = msg, false
+			c.queryEpoch++
+			wakeChan(c.events)
+			c.refreshReadiness(uri)
+			c.emitTraceLocked("workerCommit", uri, worker, r)
+		}
 		if !reused {
 			r.parses++
 		}
@@ -587,7 +649,10 @@ func (c *catalog) process(job shared.WorkTicket) {
 			}
 		}
 		f.hash, f.target, f.config, f.revision, f.problem, f.invalidated = hash, doc.Target, r.identity, snap.Revision(), "", false
+		c.queryEpoch++
 		c.affected(change.Affected)
+		c.refreshReadiness(uri)
+		c.emitTraceLocked("workerCommit", uri, worker, r)
 	})
 }
 
@@ -602,12 +667,17 @@ func (c *catalog) finishFile(uri source.URI, f *catalogFile, stamp, epoch uint64
 			c.mark(uri, shared.Related, false)
 		default:
 			f.problem, r.complete = err.Error(), false
+			c.queryEpoch++
 			wakeChan(c.events)
 		}
 	})
 }
 
 func (c *catalog) readSnapshot(ctx context.Context, uri source.URI) (catalogSnapshot, error) {
+	return c.readSnapshotTraced(ctx, uri, "")
+}
+
+func (c *catalog) readSnapshotTraced(ctx context.Context, uri source.URI, worker string) (catalogSnapshot, error) {
 	for {
 		var p string
 		var ticket shared.ReadTicket
@@ -618,10 +688,16 @@ func (c *catalog) readSnapshot(ctx context.Context, uri source.URI) (catalogSnap
 		c.locked(func() {
 			if f := c.files[uri]; f != nil && f.blocked {
 				err = errors.New(cmp.Or(f.problem, "opened document is unavailable"))
+				if worker != "" {
+					c.emitTraceLocked("workerReadStart", uri, worker, nil)
+				}
 				return
 			}
 			if snap, open := c.documents.Snapshot(uri); open {
 				read, ready = c.observeSnapshot(uri, snap), true
+				if worker != "" {
+					c.emitTraceLocked("workerReadStart", uri, worker, nil)
+				}
 				return
 			}
 			if pending = c.reading[uri]; pending != nil {
@@ -637,6 +713,9 @@ func (c *catalog) readSnapshot(ctx context.Context, uri source.URI) (catalogSnap
 			done = make(chan struct{})
 			c.reading[uri] = done
 			ticket, err = c.documents.BeginRead(uri)
+			if worker != "" {
+				c.emitTraceLocked("workerReadStart", uri, worker, nil)
+			}
 		})
 		if ready {
 			return read, nil
@@ -660,11 +739,11 @@ func (c *catalog) readSnapshot(ctx context.Context, uri source.URI) (catalogSnap
 			}
 			return catalogSnapshot{}, err
 		}
-		return c.readDiskSnapshot(ctx, uri, p, ticket, done)
+		return c.readDiskSnapshotTraced(ctx, uri, p, ticket, done, worker)
 	}
 }
 
-func (c *catalog) readDiskSnapshot(ctx context.Context, uri source.URI, p string, ticket shared.ReadTicket, done chan struct{}) (catalogSnapshot, error) {
+func (c *catalog) readDiskSnapshotTraced(ctx context.Context, uri source.URI, p string, ticket shared.ReadTicket, done chan struct{}, worker string) (catalogSnapshot, error) {
 	defer c.locked(func() {
 		if c.reading[uri] == done {
 			delete(c.reading, uri)
@@ -673,7 +752,13 @@ func (c *catalog) readDiskSnapshot(ctx context.Context, uri source.URI, p string
 	})
 	defer c.documents.DiscardRead(ticket)
 	text, err := workspace.ReadText(ctx, p)
+	if worker != "" && c.traceHook != nil && c.traceHook.onEvent != nil {
+		c.traceHook.onEvent(catalogTraceEvent{Op: "workerDiskIO", URI: uri, Worker: worker})
+	}
 	if err != nil {
+		if worker != "" && c.traceHook != nil {
+			c.locked(func() { c.emitTraceLocked("workerReadPublish", uri, worker, nil) })
+		}
 		return catalogSnapshot{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -684,6 +769,9 @@ func (c *catalog) readDiskSnapshot(ctx context.Context, uri source.URI, p string
 	defer c.mu.Unlock()
 	snap, err := c.documents.PublishRead(ticket, text)
 	if err != nil {
+		if worker != "" {
+			c.emitTraceLocked("workerReadPublish", uri, worker, nil)
+		}
 		return catalogSnapshot{}, err
 	}
 	f := c.files[uri]
@@ -699,6 +787,9 @@ func (c *catalog) readDiskSnapshot(ctx context.Context, uri source.URI, p string
 			return catalogSnapshot{}, err
 		}
 		read.Snapshot = restored
+	}
+	if worker != "" {
+		c.emitTraceLocked("workerReadPublish", uri, worker, nil)
 	}
 	return read, nil
 }
@@ -718,6 +809,7 @@ func (c *catalog) observeSnapshotHash(uri source.URI, snap source.Snapshot, hash
 	}
 	if read.changed = prevHash != hash && (f.observed || !f.invalidated); read.changed {
 		f.stamp++
+		c.queryEpoch++
 		c.invalidate(uri, f)
 		if r := c.roots[f.root]; r != nil {
 			r.complete, r.reported = false, false
@@ -1024,7 +1116,15 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 	var pendingOpen []string
 	for addr, b := range buffers {
 		u := source.URI(addr)
-		if u == caller.Snapshot.URI() || exclude[u] || matched[u] || b.unavailable != "" {
+		if u == caller.Snapshot.URI() || exclude[u] || matched[u] {
+			continue
+		}
+		if b.unavailable != "" {
+			if p, pErr := filePath(addr); pErr == nil && bestRoot(roots, addr) == root && filepath.Base(p) != ".argo-workflows-ls.yaml" {
+				proofs = append(proofs, catalogProof{buffers: map[source.URI]bufferProof{
+					u: {opened: true, unavailable: true, version: b.version, revision: b.snapshot.Revision()},
+				}})
+			}
 			continue
 		}
 		text := b.snapshot.Text()
@@ -1074,7 +1174,10 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 				c.facts.Restore(ctx, workspace.Workspace{Documents: []workspace.Document{doc}})
 			}
 			docs = append(docs, doc)
-			proofs = append(proofs, catalogProof{buffers: map[source.URI]source.Revision{source.URI(addr): buffers[addr].snapshot.Revision()}})
+			b := buffers[addr]
+			proofs = append(proofs, catalogProof{buffers: map[source.URI]bufferProof{
+				source.URI(addr): {opened: true, version: b.version, revision: b.snapshot.Revision()},
+			}})
 		}
 	}
 	return docs, proofs, nil
@@ -1082,6 +1185,9 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 
 func (c *catalog) validLocked(proofs []catalogProof) bool {
 	return !slices.ContainsFunc(proofs, func(proof catalogProof) bool {
+		if proof.hasQueryEpoch && c.queryEpoch != proof.queryEpoch {
+			return true
+		}
 		if proof.root == "" {
 			return false
 		}
@@ -1327,6 +1433,7 @@ func (c *catalog) discoverRoot(r *catalogRoot) bool {
 			if err != nil {
 				r.scanProblem, r.done = err.Error(), true
 			}
+			c.emitTraceLocked("discoverStart", "", "", r)
 		})
 	}
 	if r.scanner == nil {
@@ -1400,6 +1507,7 @@ func (c *catalog) discoverRoot(r *catalogRoot) bool {
 					} else {
 						c.refreshReadiness(uri)
 					}
+					c.emitTraceLocked("discoverObserve", uri, "", r)
 				}
 			}
 		})
@@ -1411,6 +1519,9 @@ func (c *catalog) discoverRoot(r *catalogRoot) bool {
 	c.locked(func() {
 		if c.roots[name] == r && r.epoch == epoch {
 			r.done = batch.Done
+			if batch.Done {
+				c.emitTraceLocked("discoverEnd", "", "", r)
+			}
 			c.finishPass(r)
 			more = !batch.Done && r.problem == "" && c.queue.Len() <= 448 && c.ctx.Err() == nil
 		}
@@ -1429,6 +1540,7 @@ func (c *catalog) finishPass(r *catalogRoot) {
 		if f.root == r.header.Root {
 			if !f.opened && r.scanPass.Missing(f.seen) {
 				c.remove(uri)
+				c.emitTraceLocked("discoverFinish", uri, "", r)
 			} else {
 				if c.queue.Pending(uri) {
 					return
@@ -1444,6 +1556,7 @@ func (c *catalog) finishPass(r *catalogRoot) {
 		}
 	}
 	r.complete, r.reported = !failed, true
+	c.emitTraceLocked("discoverFinish", "", "", r)
 	if r.nextPass.IsZero() {
 		r.nextPass = time.Now().Add(30 * time.Second)
 	}
@@ -1510,11 +1623,18 @@ func (c *catalog) symbolPage(ctx context.Context, cur *symbolCursor, rem int) ([
 	}
 	defer c.mu.Unlock()
 	if cur.epoch != c.queryEpoch {
+		if c.traceHook != nil && c.traceHook.onEvent != nil {
+			c.traceHook.onEvent(catalogTraceEvent{Op: "symPage", OK: false})
+		}
 		return nil, 0, index.ErrQueryChanged
 	}
-	page := make([]symbolFile, 0, workspaceSymbolPageSize)
+	pageSize := workspaceSymbolPageSize
+	if c.traceHook != nil && c.traceHook.symPageSize > 0 {
+		pageSize = c.traceHook.symPageSize
+	}
+	page := make([]symbolFile, 0, pageSize)
 	work := 0
-	for cur.next < cur.end && work < workspaceSymbolPageSize {
+	for cur.next < cur.end && work < pageSize {
 		if err := ctx.Err(); err != nil {
 			return nil, work, err
 		}
@@ -1526,6 +1646,9 @@ func (c *catalog) symbolPage(ctx context.Context, cur *symbolCursor, rem int) ([
 		if f := c.files[uri]; f != nil && !f.invalidated && !f.blocked && f.problem == "" && c.roots[f.root] != nil {
 			page = append(page, symbolFile{uri, f.root, c.roots[f.root].epoch, catalogInput{f.stamp, f.hash}, f.symbols})
 		}
+	}
+	if c.traceHook != nil && c.traceHook.onEvent != nil {
+		c.traceHook.onEvent(catalogTraceEvent{Op: "symPage", OK: true})
 	}
 	return page, work, nil
 }
@@ -1539,11 +1662,14 @@ func (c *catalog) workspaceSymbols(ctx context.Context, query string, maxWork in
 		return nil, nil, err
 	}
 	cur := symbolCursor{end: len(c.queryFiles), epoch: c.queryEpoch}
+	if c.traceHook != nil && c.traceHook.onEvent != nil {
+		c.traceHook.onEvent(catalogTraceEvent{Op: "symStart", End: cur.end})
+	}
 	c.mu.Unlock()
 	if maxWork <= 0 {
 		return nil, nil, index.ErrQueryBudget
 	}
-	matches, rem := []symbolMatch{}, maxWork
+	matches, scanned, rem := []symbolMatch{}, []symbolFile{}, maxWork
 	for cur.next < cur.end {
 		page, work, pErr := c.symbolPage(ctx, &cur, rem)
 		rem -= work
@@ -1551,6 +1677,7 @@ func (c *catalog) workspaceSymbols(ctx context.Context, query string, maxWork in
 			return nil, nil, pErr
 		}
 		for _, f := range page {
+			scanned = append(scanned, symbolFile{uri: f.uri, root: f.root, epoch: f.epoch, input: f.input})
 			for ord, sym := range f.symbols {
 				if err := ctx.Err(); err != nil {
 					return nil, nil, err
@@ -1568,22 +1695,46 @@ func (c *catalog) workspaceSymbols(ctx context.Context, query string, maxWork in
 				}
 			}
 		}
+		if c.traceHook != nil && c.traceHook.afterSymPage != nil {
+			c.traceHook.afterSymPage(cur.next)
+		}
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	items, proofs, err := buildSymbolResult(ctx, matches, scanned, cur.epoch, true)
+	if err != nil {
 		return nil, nil, err
 	}
 	if err := c.lockSymbols(ctx); err != nil {
 		return nil, nil, err
 	}
-	ok := cur.epoch == c.queryEpoch
+	ok := cur.epoch == c.queryEpoch && c.validLocked(proofs)
+	if c.traceHook != nil && c.traceHook.onEvent != nil {
+		seenURI := map[string]bool{}
+		var matchURIs []string
+		for _, m := range matches {
+			u := string(m.uri)
+			if !seenURI[u] {
+				seenURI[u] = true
+				matchURIs = append(matchURIs, u)
+			}
+		}
+		slices.Sort(matchURIs)
+		c.traceHook.onEvent(catalogTraceEvent{Op: "symFinish", OK: ok, MatchURIs: matchURIs})
+	}
 	c.mu.Unlock()
 	if !ok {
 		return nil, nil, index.ErrQueryChanged
 	}
-	return symbolResult(ctx, matches)
+	return items, proofs, nil
 }
 
 func symbolResult(ctx context.Context, matches []symbolMatch) ([]symbolInformation, []catalogProof, error) {
+	return buildSymbolResult(ctx, matches, nil, 0, false)
+}
+
+func buildSymbolResult(ctx context.Context, matches []symbolMatch, scanned []symbolFile, queryEpoch uint64, hasQueryEpoch bool) ([]symbolInformation, []catalogProof, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -1593,19 +1744,33 @@ func symbolResult(ctx context.Context, matches []symbolMatch) ([]symbolInformati
 	}
 	out := make([]symbolInformation, 0, len(matches))
 	byRoot := map[string]*catalogProof{}
+	record := func(root string, epoch uint64, uri source.URI, input catalogInput) error {
+		p := byRoot[root]
+		if p == nil {
+			p = &catalogProof{root: root, epoch: epoch, files: map[source.URI]catalogInput{}}
+			byRoot[root] = p
+		}
+		if p.epoch != epoch {
+			return index.ErrQueryChanged
+		}
+		p.files[uri] = input
+		return nil
+	}
+	for _, sf := range scanned {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if err := record(sf.root, sf.epoch, sf.uri, sf.input); err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, m := range matches {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		p := byRoot[m.root]
-		if p == nil {
-			p = &catalogProof{root: m.root, epoch: m.epoch, files: map[source.URI]catalogInput{}}
-			byRoot[m.root] = p
+		if err := record(m.root, m.epoch, m.uri, m.input); err != nil {
+			return nil, nil, err
 		}
-		if p.epoch != m.epoch {
-			return nil, nil, index.ErrQueryChanged
-		}
-		p.files[m.uri] = m.input
 		out = append(out, symbolInformation{
 			Name:          m.symbol.Name,
 			Kind:          m.symbol.Kind,
@@ -1613,9 +1778,15 @@ func symbolResult(ctx context.Context, matches []symbolMatch) ([]symbolInformati
 			ContainerName: m.symbol.Container,
 		})
 	}
-	outProofs := make([]catalogProof, 0, len(byRoot))
+	outProofs := make([]catalogProof, 0, len(byRoot)+1)
 	for _, p := range byRoot {
+		if hasQueryEpoch {
+			p.hasQueryEpoch, p.queryEpoch = true, queryEpoch
+		}
 		outProofs = append(outProofs, *p)
+	}
+	if hasQueryEpoch && len(outProofs) == 0 {
+		outProofs = append(outProofs, catalogProof{hasQueryEpoch: true, queryEpoch: queryEpoch})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

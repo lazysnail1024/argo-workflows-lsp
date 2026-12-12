@@ -2,48 +2,61 @@
 (***************************************************************************)
 (* Standalone model check for Layer 0 k8s-crd-toolkit/index contract.      *)
 (* Verifies ticket uniqueness, monotonicity, scope migration pending       *)
-(* counts, Dependents retention across Begin, and capacity invariants.     *)
+(* counts, Dependents retention across Begin, Files/Symbols/Refs/Bytes     *)
+(* capacity bounds, and IndexRemove affected & semanticChanged semantics.  *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, ToolkitIndex
 
-CONSTANTS URIs, Scopes, Keys, MaxFiles, MaxSymbols, MaxTickets
+CONSTANTS URIs, Scopes, Keys, MaxFiles, MaxSymbols, MaxRefs, MaxBytes, MaxTickets
 
-VARIABLES idx, issuedTickets
+VARIABLES idx, issuedTickets, lastRemoveOK
 
-vars == <<idx, issuedTickets>>
+vars == <<idx, issuedTickets, lastRemoveOK>>
+
+IdxLimits == [files |-> MaxFiles, symbols |-> MaxSymbols, refs |-> MaxRefs, bytes |-> MaxBytes]
 
 FactsSpace == {
     [digest |-> 1, symbols |-> {k}, refs |-> {}, deps |-> {}] : k \in Keys
 } \cup {
     [digest |-> 2, symbols |-> {}, refs |-> {k}, deps |-> {}] : k \in Keys
+} \cup {
+    [digest |-> 3, symbols |-> {}, refs |-> {}, deps |-> {}]
 }
 
 Init ==
     /\ idx = IndexInit(URIs, Scopes)
     /\ issuedTickets = {}
+    /\ lastRemoveOK = TRUE
 
 DoBegin(u, sc, rev) ==
     /\ idx.nextTicket < MaxTickets
-    /\ LET r == IndexBegin(idx, u, sc, rev, MaxFiles) IN
+    /\ LET r == IndexBegin(idx, u, sc, rev, IdxLimits) IN
        /\ idx' = r.index
        /\ issuedTickets' = IF r.ok THEN issuedTickets \cup {<<u, r.ticket>>} ELSE issuedTickets
+       /\ UNCHANGED lastRemoveOK
 
 DoCommit(u, t, f) ==
     /\ <<u, t>> \in issuedTickets
-    /\ LET r == IndexCommit(idx, u, t, f, MaxSymbols) IN
+    /\ LET r == IndexCommit(idx, u, t, f, IdxLimits) IN
        /\ idx' = r.index
-       /\ UNCHANGED issuedTickets
+       /\ UNCHANGED <<issuedTickets, lastRemoveOK>>
 
 DoReuse(u, t) ==
     /\ <<u, t>> \in issuedTickets
     /\ LET r == IndexReuse(idx, u, t) IN
        /\ idx' = r.index
-       /\ UNCHANGED issuedTickets
+       /\ UNCHANGED <<issuedTickets, lastRemoveOK>>
 
 DoRemove(u) ==
-    /\ LET r == IndexRemove(idx, u) IN
-       /\ idx' = r.index
-       /\ UNCHANGED issuedTickets
+    /\ LET wasPresent == idx.files[u].present
+           hadData == wasPresent /\ (idx.files[u].fresh \/ idx.files[u].hasRetained)
+           r == IndexRemove(idx, u)
+           removeValid ==
+               IF ~wasPresent THEN (r.change.affected = {} /\ ~r.change.semanticChanged)
+               ELSE (u \in r.change.affected /\ r.change.semanticChanged = hadData)
+       IN /\ idx' = r.index
+          /\ lastRemoveOK' = (lastRemoveOK /\ removeValid)
+          /\ UNCHANGED issuedTickets
 
 Next ==
     \/ \E u \in URIs, sc \in Scopes, rev \in 1..2 : DoBegin(u, sc, rev)
@@ -53,9 +66,12 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-(* Invariants derived from contracts/toolkit-design-8.md *)
+(* Invariants derived from upstream k8s-crd-toolkit/index/index.go *)
 Inv_FileCapacity == IndexFileCount(idx) <= MaxFiles
 Inv_SymbolCapacity == IndexSymbolCount(idx) <= MaxSymbols
+Inv_RefCapacity == IndexRefCount(idx) <= MaxRefs
+Inv_ByteCapacity == IndexByteCount(idx) <= MaxBytes
+Inv_RemoveSemantics == lastRemoveOK
 Inv_TicketUniqueness ==
     \A u1, u2 \in URIs :
         (u1 # u2 /\ idx.files[u1].present /\ idx.files[u2].present /\ idx.files[u1].ticket # 0)
@@ -74,5 +90,7 @@ MC_Scopes == {"s1", "s2"}
 MC_Keys == {1, 2}
 MC_MaxFiles == 2
 MC_MaxSymbols == 2
+MC_MaxRefs == 2
+MC_MaxBytes == 7
 MC_MaxTickets == 4
 =============================================================================

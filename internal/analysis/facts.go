@@ -301,7 +301,7 @@ func (n workflowValue) Elements() []workflowValue {
 		if n.origin != "exact" {
 			origin = n.origin
 		}
-		result[i] = workflowValue{value, node, origin, true, n.shared}
+		result[i] = workflowValue{value, node, exOrDer(n.shared, node.Span(), origin), true, n.shared}
 	}
 	return result
 }
@@ -391,7 +391,7 @@ func (n workflowValue) forEachElement(fn func(workflowValue)) {
 		if n.origin != "exact" {
 			origin = n.origin
 		}
-		fn(workflowValue{value, node, origin, true, n.shared})
+		fn(workflowValue{value, node, exOrDer(n.shared, node.Span(), origin), true, n.shared})
 	}
 }
 func (n workflowValue) forEachMember(fn func(name string, keyNode yamlview.Node, hasKey bool, val workflowValue)) {

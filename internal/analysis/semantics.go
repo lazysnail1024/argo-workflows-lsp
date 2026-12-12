@@ -37,7 +37,13 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 		paramJSONs[vi] = wfFeat(ver, workflowParametersJSON)
 	}
 	tmplKind, root := isTmpl(kind), workflowValue{value, sourceRoot, "exact", true, shared}
-	spec, _ := specOf(root, kind)
+	spec, specPath := specOf(root, kind)
+	tBase := append(append([]string(nil), specPath...), "templates", "*")
+	tBase = tBase[:len(tBase):len(tBase)]
+	taskBase := append(slices.Clone(tBase), "dag", "tasks", "*")
+	taskBase = taskBase[:len(taskBase):len(taskBase)]
+	stepBase := append(slices.Clone(tBase), "steps", "*", "*")
+	stepBase = stepBase[:len(stepBase):len(stepBase)]
 	templates, byName, specArgs := wm(spec, "templates").Elements(), map[string][]workflowValue{}, wm(spec, "arguments")
 	inherited, wfParams := wm(spec, "workflowTemplateRef").present, namedInputs(specArgs, "parameters")
 	params, _ := wm(specArgs, "parameters").value.([]any)
@@ -335,8 +341,8 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 		in := wm(tmpl, "inputs")
 		inParams := namedInputs(in, "parameters")
 		inArts := namedInputs(in, "artifacts")
-		var scan func(workflowValue)
-		scan = func(node workflowValue) {
+		var scan func(workflowValue, []string)
+		scan = func(node workflowValue, path []string) {
 			if refErr != nil || ctx.Err() != nil {
 				if refErr == nil {
 					refErr = ctx.Err()
@@ -345,10 +351,24 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 			}
 			if node.Kind() == yamlview.Scalar {
 				sv := wStr(node)
-				if !strings.Contains(sv, "{{") {
+				mode := renameFieldMode(path)
+				var refs []memberReference
+				var e error
+				switch {
+				case strings.Contains(sv, "{{"):
+					refs, e = scalarReferences(ctx, sv)
+				case mode == renameExpressionField && strings.TrimSpace(sv) != "":
+					refs, e = expressionReferences(ctx, sv)
+				case mode == renameVariableField && strings.TrimSpace(sv) != "":
+					trimmed := strings.TrimSpace(sv)
+					if after, expr := strings.CutPrefix(trimmed, "="); expr {
+						refs, e = expressionReferences(ctx, after)
+					} else {
+						refs = memberReferences(trimmed)
+					}
+				default:
 					return
 				}
-				refs, e := scalarReferences(ctx, sv)
 				if e != nil {
 					refErr = e
 					emit(ctx.Err() == nil, node, true, "WF_REFERENCE_INCOMPLETE", "Reference analysis incomplete: "+e.Error())
@@ -405,6 +425,7 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 				}
 				return
 			}
+			p := path[:len(path):len(path)]
 			node.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
 				if refErr != nil {
 					return
@@ -425,20 +446,21 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 						}
 					}
 				}
-				scan(val)
+				scan(val, append(p, k))
 			})
 			node.forEachElement(func(c workflowValue) {
 				if refErr == nil {
-					scan(c)
+					scan(c, append(p, "*"))
 				}
 			})
 		}
 
-		scanHolder := func(holder workflowValue, withSelf func(func())) {
+		scanHolder := func(holder workflowValue, basePath []string, withSelf func(func())) {
 			if holder.Kind() != yamlview.Mapping {
-				scan(holder)
+				scan(holder, basePath)
 				return
 			}
+			bp := basePath[:len(basePath):len(basePath)]
 			holder.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
 				if refErr != nil {
 					return
@@ -459,11 +481,12 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 						}
 					}
 				}
+				nextPath := append(bp, k)
 				if k == "hooks" && withSelf != nil {
-					withSelf(func() { scan(val) })
+					withSelf(func() { scan(val, nextPath) })
 					return
 				}
-				scan(val)
+				scan(val, nextPath)
 			})
 		}
 
@@ -539,7 +562,7 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 						}
 					}
 					selfID, hasSelf := taskNameID[wstr(task, "name")]
-					scanHolder(task, func(run func()) {
+					scanHolder(task, taskBase, func(run func()) {
 						if !hasSelf {
 							run()
 							return
@@ -582,7 +605,7 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 					}
 					curTaskMap = vis
 					selfName := wstr(task, "name")
-					scanHolder(task, func(run func()) {
+					scanHolder(task, taskBase, func(run func()) {
 						if calls := taskNames[selfName]; len(calls) > 0 {
 							prev, had := vis[selfName]
 							if len(calls) == 1 {
@@ -609,7 +632,7 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 		wm(tmpl, "steps").forEachElement(func(g workflowValue) {
 			g.forEachElement(func(s workflowValue) {
 				selfName := wstr(s, "name")
-				scanHolder(s, func(run func()) {
+				scanHolder(s, stepBase, func(run func()) {
 					if selfName != "" {
 						prev, had := visSteps[selfName]
 						visSteps[selfName] = append(slices.Clone(prev), s)
@@ -639,7 +662,7 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 				} else {
 					curTaskMap, curStepMap = nil, nil
 				}
-				scan(mVal)
+				scan(mVal, append(tBase, mName))
 			}
 		})
 	}

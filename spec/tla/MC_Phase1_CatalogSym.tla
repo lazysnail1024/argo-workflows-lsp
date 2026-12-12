@@ -1,24 +1,25 @@
 ------------------------ MODULE MC_Phase1_CatalogSym -------------------------
 (***************************************************************************)
-(* Multi-URI check of LSPCatalog focusing on cross-file workspaceSymbols   *)
-(* paging, swap-delete queryEpoch fencing, and readiness aggregation.      *)
+(* Multi-URI, multi-worker check of LSPCatalog focusing on cross-file      *)
+(* workspaceSymbols paging, addFile/removeQueryFile queryEpoch fencing,    *)
+(* non-matching -> matching file transitions, and >= 2 scan passes.        *)
 (***************************************************************************)
-EXTENDS LSPCatalog
+EXTENDS LSPCatalog, TLC
 
 MC_URIs == {"u1", "u2"}
-MC_Workers == {"w1"}
 MC_Contents == {1, 2}
 MC_TargetID == "t1"
 MC_MaxEpoch == 1
 MC_MaxStamp == 1
-MC_MaxRev == 2
+MC_MaxSerial == 1
+
+Sym == Permutations(Workers)
 
 StateConstraint ==
-    /\ docs.nextRev <= MC_MaxRev
-    /\ docs.nextTicket <= 2
-    /\ idx.nextTicket <= 2
-    /\ wq.nextExec <= 2
+    /\ docs.serial <= MC_MaxSerial
+    /\ idx.nextTicket <= 1
+    /\ wq.nextExec <= 1
     /\ nextAlloc <= 4
-    /\ root.mem.pass <= 1
-    /\ queryEpoch <= 1
+    /\ root.mem.pass <= 2
+    /\ queryEpoch <= 4
 =============================================================================

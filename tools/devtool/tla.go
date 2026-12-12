@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	tlaToolsVersion = "1.7.4"
-	tlaToolsURL     = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
-	tlaToolsSHA256  = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+	tlaToolsVersion     = "1.8.0"
+	tlaToolsURL         = "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+	tlaToolsSHA256      = "f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a"
+	tlaCommunityVersion = "202612012002"
+	tlaCommunityURL     = "https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps.jar"
+	tlaCommunitySHA256  = "8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d"
 )
 
 type tlaMappingManifest struct {
@@ -59,36 +62,54 @@ var (
 	reTLAIdent  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 )
 
+func ensurePinnedJar(client *http.Client, target, url, wantSHA string, maxBytes int64) bool {
+	if existing, err := os.ReadFile(target); err == nil && sha256Hex(existing) == wantSHA {
+		return true
+	}
+	payload, status := fetchURL(client, url, maxBytes)
+	got := sha256Hex(payload)
+	require(status == http.StatusOK && got == wantSHA, "%s download/SHA-256 mismatch (status=%d got=%s want=%s)", filepath.Base(target), status, got, wantSHA)
+	writeFilePerm(target, payload, 0o644)
+	return false
+}
+
 func cmdInstallTLA(args []string) {
 	fl := parseStrFlags("install-tla", args, "output", "artifacts/tools")
 	reqFlags(fl, "output")
 	absOut := must(filepath.Abs(fl["output"]))
-	target := filepath.Join(absOut, "tla2tools.jar")
-	if existing, err := os.ReadFile(target); err == nil && sha256Hex(existing) == tlaToolsSHA256 {
-		writeFilePerm(filepath.Join(absOut, "tla-manifest.json"), encodeJSON(obj{
-			"tool":    "tla2tools",
+	client := &http.Client{Timeout: 180 * time.Second}
+
+	toolsPath := filepath.Join(absOut, "tla2tools.jar")
+	toolsCached := ensurePinnedJar(client, toolsPath, tlaToolsURL, tlaToolsSHA256, 64*1024*1024)
+
+	commPath := filepath.Join(absOut, "CommunityModules-deps.jar")
+	commCached := ensurePinnedJar(client, commPath, tlaCommunityURL, tlaCommunitySHA256, 128*1024*1024)
+
+	writeFilePerm(filepath.Join(absOut, "tla-manifest.json"), encodeJSON(obj{
+		"tla2tools": obj{
 			"version": tlaToolsVersion,
 			"url":     tlaToolsURL,
 			"sha256":  tlaToolsSHA256,
-			"path":    target,
-			"cached":  true,
-		}, true), 0o644)
-		writeCompactJSON(obj{"passed": true, "path": target, "sha256": tlaToolsSHA256, "cached": true})
-		return
-	}
-	client := &http.Client{Timeout: 180 * time.Second}
-	payload, status := fetchURL(client, tlaToolsURL, 64*1024*1024)
-	require(status == http.StatusOK && sha256Hex(payload) == tlaToolsSHA256, "tla2tools.jar download/SHA-256 mismatch (status=%d got=%s want=%s)", status, sha256Hex(payload), tlaToolsSHA256)
-	writeFilePerm(target, payload, 0o644)
-	writeFilePerm(filepath.Join(absOut, "tla-manifest.json"), encodeJSON(obj{
-		"tool":    "tla2tools",
-		"version": tlaToolsVersion,
-		"url":     tlaToolsURL,
-		"sha256":  tlaToolsSHA256,
-		"path":    target,
-		"cached":  false,
+			"path":    toolsPath,
+			"cached":  toolsCached,
+		},
+		"communityModules": obj{
+			"version": tlaCommunityVersion,
+			"url":     tlaCommunityURL,
+			"sha256":  tlaCommunitySHA256,
+			"path":    commPath,
+			"cached":  commCached,
+		},
 	}, true), 0o644)
-	writeCompactJSON(obj{"passed": true, "path": target, "sha256": tlaToolsSHA256, "cached": false})
+	writeCompactJSON(obj{
+		"passed":                 true,
+		"path":                   toolsPath,
+		"sha256":                 tlaToolsSHA256,
+		"cached":                 toolsCached,
+		"communityModulesPath":   commPath,
+		"communityModulesSha256": tlaCommunitySHA256,
+		"communityModulesCached": commCached,
+	})
 }
 
 func resolveJavaBinary(root, explicit string) string {
@@ -221,11 +242,21 @@ func verifyTLAMapping(root, tlaDir string) int {
 	return verifiedSymbols
 }
 
+func checkTLCWarnings(base string, out []byte) {
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Warning:") {
+			fail("TLC emitted unexpected warning for %s: %s\n%s", base, trimmed, string(out))
+		}
+	}
+}
+
 func cmdVerifyTLA(args []string) {
 	fl := parseStrFlags("verify-tla", args,
 		"root", "",
 		"dir", "spec/tla",
 		"jar", "artifacts/tools/tla2tools.jar",
+		"community-jar", "artifacts/tools/CommunityModules-deps.jar",
 		"java", "",
 		"metadir", "artifacts/tla/states",
 		"workers", "auto",
@@ -234,11 +265,15 @@ func cmdVerifyTLA(args []string) {
 	root := findRepoRoot(fl["root"])
 	tlaDir := pick(filepath.IsAbs(fl["dir"]), fl["dir"], filepath.Join(root, fl["dir"]))
 	jarPath := pick(filepath.IsAbs(fl["jar"]), fl["jar"], filepath.Join(root, fl["jar"]))
+	commJarPath := pick(filepath.IsAbs(fl["community-jar"]), fl["community-jar"], filepath.Join(root, fl["community-jar"]))
 	metaBase := pick(filepath.IsAbs(fl["metadir"]), fl["metadir"], filepath.Join(root, fl["metadir"]))
 	javaBin := resolveJavaBinary(root, fl["java"])
 
 	jarBytes := readBoundedRegular(jarPath, 64*1024*1024)
 	require(sha256Hex(jarBytes) == tlaToolsSHA256, "tla2tools.jar SHA-256 mismatch at %s (got=%s want=%s)", jarPath, sha256Hex(jarBytes), tlaToolsSHA256)
+	commBytes := readBoundedRegular(commJarPath, 128*1024*1024)
+	require(sha256Hex(commBytes) == tlaCommunitySHA256, "CommunityModules-deps.jar SHA-256 mismatch at %s (got=%s want=%s)", commJarPath, sha256Hex(commBytes), tlaCommunitySHA256)
+	classPath := jarPath + string(os.PathListSeparator) + commJarPath
 
 	mappedSymbols := verifyTLAMapping(root, tlaDir)
 
@@ -265,14 +300,16 @@ func cmdVerifyTLA(args []string) {
 
 	// 1. Run SANY parser & semantic checker on every TLA+ module.
 	for _, name := range allTLA {
-		cmd := exec.Command(javaBin, "-cp", jarPath, "tla2sany.SANY", name)
+		cmd := exec.Command(javaBin, "-cp", classPath, "tla2sany.SANY", name)
 		cmd.Dir = tlaDir
 		out, err := cmd.CombinedOutput()
 		require(err == nil && !bytes.Contains(out, []byte("Semantic errors")) && !bytes.Contains(out, []byte("Parse Error")), "SANY failed on %s: %v\n%s", name, err, string(out))
 	}
 
-	// 2. Run TLC model checker on every MC_*.cfg entry.
-	require(len(mcConfigs) > 0, "no MC_*.cfg specs matched in %s (only=%q)", tlaDir, fl["only"])
+	runTraces := fl["only"] == "" || strings.Contains(strings.ToLower(fl["only"]), "trace")
+	require(len(mcConfigs) > 0 || runTraces, "no MC_*.cfg specs matched in %s (only=%q)", tlaDir, fl["only"])
+
+	// 2. Run TLC model checker on every MC_*.cfg entry (warnings fail closed).
 	results := make([]tlaCheckResult, 0, len(mcConfigs))
 	for _, base := range mcConfigs {
 		specFile := base + ".tla"
@@ -287,10 +324,10 @@ func cmdVerifyTLA(args []string) {
 		cmd := exec.Command(javaBin,
 			"-XX:+UseParallelGC",
 			"-Xmx2g",
-			"-cp", jarPath,
+			"-cp", classPath,
 			"tlc2.TLC",
 			"-cleanup",
-			"-nowarning",
+			"-noGenerateSpecTE",
 			"-metadir", metaDir,
 			"-workers", fl["workers"],
 			"-config", cfgFile,
@@ -309,6 +346,7 @@ func cmdVerifyTLA(args []string) {
 		if !passed {
 			fail("TLC failed for %s (%dms): %v\n%s", base, elapsed, runErr, string(out))
 		}
+		checkTLCWarnings(base, out)
 		results = append(results, tlaCheckResult{
 			Spec:            specFile,
 			Config:          cfgFile,
@@ -319,12 +357,32 @@ func cmdVerifyTLA(args []string) {
 		})
 	}
 
+	// 3. Run real Go-to-TLA+ NDJSON trace conformance & negative-control tests.
+	traceDurationMs := int64(0)
+	if runTraces {
+		start := time.Now()
+		cmd := exec.Command("go", "test", "-mod=readonly", "-count=1", "-run", "^TestTLATrace", "./internal/lsp")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(),
+			"ARGO_TLA_VERIFY=1",
+			"ARGO_TLA_JAVA="+javaBin,
+			"ARGO_TLA_JAR="+jarPath,
+			"ARGO_TLA_COMMUNITY_JAR="+commJarPath,
+		)
+		out, err := cmd.CombinedOutput()
+		traceDurationMs = time.Since(start).Milliseconds()
+		require(err == nil, "Go-to-TLA+ NDJSON trace conformance failed (%dms): %v\n%s", traceDurationMs, err, string(out))
+	}
+
 	writeCompactJSON(obj{
-		"passed":        true,
-		"tlaTools":      tlaToolsVersion,
-		"modulesParsed": len(allTLA),
-		"mappedSymbols": mappedSymbols,
-		"modelsChecked": len(results),
-		"results":       results,
+		"passed":           true,
+		"tlaTools":         tlaToolsVersion,
+		"communityModules": tlaCommunityVersion,
+		"modulesParsed":    len(allTLA),
+		"mappedSymbols":    mappedSymbols,
+		"modelsChecked":    len(results),
+		"tracesVerified":   runTraces,
+		"traceDurationMs":  traceDurationMs,
+		"results":          results,
 	})
 }
