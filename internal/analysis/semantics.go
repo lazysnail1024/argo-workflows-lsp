@@ -434,6 +434,39 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 			})
 		}
 
+		scanHolder := func(holder workflowValue, withSelf func(func())) {
+			if holder.Kind() != yamlview.Mapping {
+				scan(holder)
+				return
+			}
+			holder.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
+				if refErr != nil {
+					return
+				}
+				if strings.Contains(k, "{{") {
+					key := workflowValue{k, holder.node, "derived", true, holder.shared}
+					if hasKey {
+						key.node, key.origin = kn, "exact"
+					}
+					refs, e := scalarReferences(ctx, k)
+					if e != nil {
+						refErr = e
+						return
+					}
+					for _, r := range refs {
+						if !r.dynamic {
+							checkWFP(key, r.parts)
+						}
+					}
+				}
+				if k == "hooks" && withSelf != nil {
+					withSelf(func() { scan(val) })
+					return
+				}
+				scan(val)
+			})
+		}
+
 		if len(tasks) > 0 {
 			if !reported && numIDs > 0 {
 				// Acyclic DAG: memoized post-order bitset reachability in O(E * N/64).
@@ -505,7 +538,21 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 							}
 						}
 					}
-					scan(task)
+					selfID, hasSelf := taskNameID[wstr(task, "name")]
+					scanHolder(task, func(run func()) {
+						if !hasSelf {
+							run()
+							return
+						}
+						sw, sbit := selfID/64, uint64(1)<<uint(selfID%64)
+						prevR, prevC := taskReach[sw], taskCertain[sw]
+						taskReach[sw] |= sbit
+						if !idAmbig[selfID] {
+							taskCertain[sw] |= sbit
+						}
+						run()
+						taskReach[sw], taskCertain[sw] = prevR, prevC
+					})
 				}
 			} else {
 				// Cyclic DAG fallback: exact per-task DFS matching original semantics.
@@ -534,7 +581,25 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 						add(dep, false)
 					}
 					curTaskMap = vis
-					scan(task)
+					selfName := wstr(task, "name")
+					scanHolder(task, func(run func()) {
+						if calls := taskNames[selfName]; len(calls) > 0 {
+							prev, had := vis[selfName]
+							if len(calls) == 1 {
+								vis[selfName] = calls
+							} else {
+								vis[selfName] = []workflowValue{}
+							}
+							run()
+							if had {
+								vis[selfName] = prev
+							} else {
+								delete(vis, selfName)
+							}
+							return
+						}
+						run()
+					})
 				}
 			}
 		}
@@ -542,7 +607,23 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 		visSteps, allSteps := map[string][]workflowValue{}, map[string][]workflowValue{}
 		curStepMap = visSteps
 		wm(tmpl, "steps").forEachElement(func(g workflowValue) {
-			g.forEachElement(func(s workflowValue) { scan(s) })
+			g.forEachElement(func(s workflowValue) {
+				selfName := wstr(s, "name")
+				scanHolder(s, func(run func()) {
+					if selfName != "" {
+						prev, had := visSteps[selfName]
+						visSteps[selfName] = append(slices.Clone(prev), s)
+						run()
+						if had {
+							visSteps[selfName] = prev
+						} else {
+							delete(visSteps, selfName)
+						}
+						return
+					}
+					run()
+				})
+			})
 			g.forEachElement(func(s workflowValue) {
 				n := wstr(s, "name")
 				if n != "" {

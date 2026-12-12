@@ -116,3 +116,233 @@ spec:
 		}
 	}
 }
+
+// TestTLALifecycleHooksSelfVisibilityMatchesRename reproduces the counterexample
+// discovered by TLC on MC_Phase3_ArgoSemantics (Inv_SemanticsMatchesRenameVisibility):
+// rename.go grants task/step lifecycle hooks visibility to self (vis.withExtra),
+// whereas semantics.go omitted self visibility on hooks, causing false-positive
+// WF_REFERENCE_SCOPE diagnostics and blocking SafeScopePlan during local rename.
+func TestTLALifecycleHooksSelfVisibilityMatchesRename(t *testing.T) {
+	y := `apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: hooks-self
+spec:
+  entrypoint: dag-main
+  templates:
+    - name: worker
+      outputs:
+        parameters:
+          - name: art
+            valueFrom:
+              path: /tmp/art
+      container:
+        image: alpine
+    - name: notify
+      inputs:
+        parameters:
+          - name: val
+      container:
+        image: alpine
+    - name: dag-main
+      dag:
+        tasks:
+          - name: build
+            template: worker
+            hooks:
+              done:
+                expression: tasks.build.status == "Succeeded"
+                template: notify
+                arguments:
+                  parameters:
+                    - name: val
+                      value: "{{tasks.build.outputs.parameters.art}}"
+    - name: steps-main
+      steps:
+        - - name: compile
+            template: worker
+            hooks:
+              done:
+                expression: steps.compile.status == "Succeeded"
+                template: notify
+                arguments:
+                  parameters:
+                    - name: val
+                      value: "{{steps.compile.outputs.parameters.art}}"
+`
+	ws, doc := safetyDoc(t, y)
+	res := AnalyzeSchema(context.Background(), doc.Snapshot, "3.6.0")
+	if !res.Completed {
+		t.Fatalf("AnalyzeSchema incomplete: %+v", res)
+	}
+	for _, d := range res.Diagnostics {
+		if d.Code == "WF_REFERENCE_SCOPE" {
+			t.Fatalf("false-positive WF_REFERENCE_SCOPE on lifecycle hook self-reference: %+v", d)
+		}
+	}
+	// Also verify local rename of task "build" passes SafeScopePlan end-to-end.
+	idx := strings.Index(y, "name: build")
+	pos, err := doc.Snapshot.Position(idx + len("name: "))
+	if err != nil {
+		t.Fatalf("Position: %v", err)
+	}
+	plan, err := RenameLocal(context.Background(), doc.Snapshot, "3.6.0", pos, "build-v2")
+	if err != nil {
+		t.Fatalf("RenameLocal failed: %v", err)
+	}
+	if err := SafeScopePlan(context.Background(), ws, doc, plan); err != nil {
+		t.Fatalf("SafeScopePlan rejected valid hook self-reference rename: %v", err)
+	}
+
+	// Negative check: self-reference outside hooks (in task arguments) MUST still
+	// produce WF_REFERENCE_SCOPE.
+	badY := strings.Replace(y, "template: worker\n            hooks:", "template: notify\n            arguments:\n              parameters:\n                - name: val\n                  value: \"{{tasks.build.status}}\"\n            hooks:", 1)
+	_, badDoc := safetyDoc(t, badY)
+	badRes := AnalyzeSchema(context.Background(), badDoc.Snapshot, "3.6.0")
+	foundScopeErr := false
+	for _, d := range badRes.Diagnostics {
+		if d.Code == "WF_REFERENCE_SCOPE" {
+			foundScopeErr = true
+		}
+	}
+	if !foundScopeErr {
+		t.Fatalf("expected WF_REFERENCE_SCOPE for self-reference outside hooks, got %+v", badRes.Diagnostics)
+	}
+}
+
+func TestTLARenameLocalRefusesTemplateDefaultsBindings(t *testing.T) {
+	// Bug #5: spec.templateDefaults is a full Template whose binding-bearing fields
+	// (dag, steps, inputs, outputs, hooks, onExit, inline, templateRef) are inherited
+	// by templates. RenameLocal must refuse rather than leave dangling references.
+	cases := []struct {
+		name string
+		td   string
+		want bool // true = must refuse
+	}{
+		{
+			name: "templateDefaults dag task calls local template",
+			td: `  templateDefaults:
+    dag:
+      tasks:
+        - name: def-task
+          template: worker
+`,
+			want: true,
+		},
+		{
+			name: "templateDefaults exports globalName output",
+			td: `  templateDefaults:
+    outputs:
+      parameters:
+        - name: p
+          globalName: exported-global
+          value: ok
+`,
+			want: true,
+		},
+		{
+			name: "templateDefaults defines inherited inputs",
+			td: `  templateDefaults:
+    inputs:
+      parameters:
+        - name: shared-in
+          value: "1"
+`,
+			want: true,
+		},
+		{
+			name: "benign templateDefaults activeDeadlineSeconds remains renamable",
+			td: `  templateDefaults:
+    activeDeadlineSeconds: 60
+`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			y := "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: td-demo\nspec:\n  entrypoint: main\n" +
+				tc.td +
+				"  templates:\n    - name: main\n      container:\n        image: alpine\n    - name: worker\n      container:\n        image: alpine\n"
+			_, doc := safetyDoc(t, y)
+			idx := strings.Index(y, "name: worker")
+			pos, err := doc.Snapshot.Position(idx + len("name: "))
+			if err != nil {
+				t.Fatalf("Position: %v", err)
+			}
+			_, err = RenameLocal(context.Background(), doc.Snapshot, "3.6.0", pos, "worker-v2")
+			if tc.want {
+				if err == nil {
+					t.Fatalf("expected RenameLocal to refuse %s, but it succeeded", tc.name)
+				}
+				ref, ok := err.(*Refusal)
+				if !ok || ref.ReasonCode != "UNMODELED_BINDING" {
+					t.Fatalf("expected UNMODELED_BINDING refusal, got %T %v", err, err)
+				}
+			} else if err != nil {
+				t.Fatalf("expected RenameLocal to succeed for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestTLARenameResourceRefusesUnknownNamespaceSameNameWT(t *testing.T) {
+	// Bug #6: in a closed scope without defaultNamespace, an un-namespaced
+	// WorkflowTemplate with the old or target name could belong to the renamed
+	// resource's namespace at deployment time.
+	target := workspace.Target{
+		ID:               "root:default",
+		Root:             "/safety",
+		Scope:            "default",
+		Version:          "3.6.0",
+		AnalysisComplete: true,
+	}
+	mkDoc := func(uri, text string) workspace.Document {
+		snap, err := source.New(source.URI(uri), 1, text)
+		if err != nil {
+			t.Fatalf("source.New(%s): %v", uri, err)
+		}
+		return workspace.Document{Snapshot: snap, Target: target}
+	}
+	wtProd := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: shared\n  namespace: prod\nspec:\n  templates:\n    - name: run\n      container:\n        image: alpine\n"
+	wfProd := "apiVersion: argoproj.io/v1alpha1\nkind: Workflow\nmetadata:\n  name: caller\n  namespace: prod\nspec:\n  entrypoint: main\n  templates:\n    - name: main\n      steps:\n        - - name: s\n            templateRef:\n              name: shared\n              template: run\n"
+	wtUnknownOld := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: shared\nspec:\n  templates:\n    - name: run\n      container:\n        image: alpine\n"
+	wtUnknownNew := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: renamed\nspec:\n  templates:\n    - name: run\n      container:\n        image: alpine\n"
+	wtUnknownUnrelated := "apiVersion: argoproj.io/v1alpha1\nkind: WorkflowTemplate\nmetadata:\n  name: unrelated\nspec:\n  templates:\n    - name: run\n      container:\n        image: alpine\n"
+
+	dWT := mkDoc("file:///safety/wt-prod.yaml", wtProd)
+	dWF := mkDoc("file:///safety/wf-prod.yaml", wfProd)
+	idx := strings.Index(wtProd, "name: shared")
+	pos, err := dWT.Snapshot.Position(idx + len("name: "))
+	if err != nil {
+		t.Fatalf("Position: %v", err)
+	}
+	mkWS := func(extra workspace.Document) workspace.Workspace {
+		return workspace.Workspace{
+			Root:      "/safety",
+			Config:    workspace.Config{SchemaVersion: 1, TargetVersion: "3.6.0", ReferencePolicy: "closed"},
+			Documents: []workspace.Document{dWT, dWF, extra},
+			Targets:   []workspace.Target{target},
+		}
+	}
+
+	// Case A: unknown-NS WorkflowTemplate with same old name must refuse.
+	wsOld := mkWS(mkDoc("file:///safety/wt-unknown-old.yaml", wtUnknownOld))
+	if _, _, err := PrepareResourceRename(context.Background(), wsOld, string(dWT.Snapshot.URI()), pos); err == nil {
+		t.Fatalf("expected PrepareResourceRename to refuse when unknown-NS WorkflowTemplate shares old name")
+	}
+	if _, err := RenameResource(context.Background(), wsOld, string(dWT.Snapshot.URI()), pos, "renamed"); err == nil {
+		t.Fatalf("expected RenameResource to refuse when unknown-NS WorkflowTemplate shares old name")
+	}
+
+	// Case B: unknown-NS WorkflowTemplate with same target newName must refuse.
+	wsNew := mkWS(mkDoc("file:///safety/wt-unknown-new.yaml", wtUnknownNew))
+	if _, err := RenameResource(context.Background(), wsNew, string(dWT.Snapshot.URI()), pos, "renamed"); err == nil {
+		t.Fatalf("expected RenameResource to refuse when unknown-NS WorkflowTemplate shares newName")
+	}
+
+	// Case C: unknown-NS WorkflowTemplate with unrelated name still succeeds.
+	wsUnrel := mkWS(mkDoc("file:///safety/wt-unknown-unrel.yaml", wtUnknownUnrelated))
+	if _, err := RenameResource(context.Background(), wsUnrel, string(dWT.Snapshot.URI()), pos, "renamed"); err != nil {
+		t.Fatalf("expected RenameResource to succeed with unrelated unknown-NS WorkflowTemplate, got %v", err)
+	}
+}

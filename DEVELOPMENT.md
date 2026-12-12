@@ -29,6 +29,15 @@ ARGO_WORKFLOWS_E2E_REPORT="$PWD/artifacts/local/e2e-report.json" \
   go test -mod=readonly -v -count=1 -timeout 15m ./tests/e2e/...
 ```
 
+## Formal verification (TLA+)
+
+Requires JDK 21 (`java` on `PATH`, or staged under `artifacts/tools/jdk21`). See [spec/tla/README.md](spec/tla/README.md) for the specification architecture and invariants.
+
+```sh
+go run -mod=readonly ./tools/devtool install-tla --output artifacts/tools
+go run -mod=readonly ./tools/devtool verify-tla
+```
+
 ## Release identity and contracts
 
 - Release version check: `go run -mod=readonly ./tools/devtool release-version --source-commit "$(git rev-parse HEAD)"`

@@ -220,6 +220,9 @@ func (s *session) bufferDocument(uri string) (workspace.Document, error) {
 		return workspace.Document{}, err
 	}
 	if b, ok := s.buffers[uri]; ok {
+		if b.unavailable != "" {
+			return workspace.Document{}, errors.New(b.unavailable)
+		}
 		snap = b.snapshot
 	}
 	if s.catalog != nil {
@@ -296,6 +299,7 @@ func (s *session) refuseBuffer(uri string, version int32, reason string) error {
 	}
 	b.version, b.unavailable = version, reason
 	s.buffers[uri] = b
+	maps.DeleteFunc(s.actions, func(_ string, act pendingAction) bool { return act.uri == uri })
 	fmt.Fprintln(s.log, reason)
 	return s.publish(uri)
 }
@@ -459,6 +463,7 @@ func (s *session) helmQuery(m message) (bool, error) {
 	chartWS.IncompleteScopes = map[string]bool{}
 	chartWS.Documents = []workspace.Document{callerDoc}
 	chartURIs := map[source.URI]bool{callerDoc.Snapshot.URI(): true}
+	chartBufDeps := map[source.URI]source.Revision{}
 
 	chart, cErr := workspace.NearestChart(name)
 	if cErr != nil {
@@ -496,6 +501,7 @@ func (s *session) helmQuery(m message) (bool, error) {
 					return nil
 				}
 				orig, text, hasSnap = buf.snapshot, buf.snapshot.Text(), true
+				chartBufDeps[source.URI(other)] = buf.snapshot.Revision()
 			} else {
 				var rErr error
 				text, rErr = workspace.ReadText(ctx, p)
@@ -508,6 +514,7 @@ func (s *session) helmQuery(m message) (bool, error) {
 					}
 					return nil
 				}
+				chartBufDeps[source.URI(other)] = 0
 			}
 			if !strings.Contains(text, "WorkflowTemplate") {
 				return nil
@@ -566,6 +573,9 @@ func (s *session) helmQuery(m message) (bool, error) {
 	}
 
 	chartResults := analysis.ExternalDefinitions(ctx, chartWS, uri, pos)
+	if len(chartBufDeps) > 0 {
+		s.proofs = append(s.proofs, catalogProof{buffers: chartBufDeps})
+	}
 
 	var extResults []analysis.Location
 	if ctx.Err() == nil {

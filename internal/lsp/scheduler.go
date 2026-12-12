@@ -69,6 +69,27 @@ func (s *session) requestCurrent(q queuedRequest) bool {
 		}))
 }
 
+func (s *session) proofsValid(proofs []catalogProof) bool {
+	if !s.catalog.valid(proofs) {
+		return false
+	}
+	for _, proof := range proofs {
+		for uri, rev := range proof.buffers {
+			b, opened := s.buffers[string(uri)]
+			if rev == 0 {
+				if opened {
+					return false
+				}
+				continue
+			}
+			if !opened || b.unavailable != "" || b.snapshot.Revision() != rev {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func Serve(in io.Reader, out, log io.Writer, render ...RenderCommand) int {
 	opts := Options{}
 	if len(render) > 0 {
@@ -438,7 +459,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				_, _ = log.Write(res.log)
 			}
 			if res.background && !res.final {
-				if !s.shutdown && res.epoch == s.epoch && s.catalog.valid(res.proofs) {
+				if !s.shutdown && res.epoch == s.epoch && s.proofsValid(res.proofs) {
 					if _, err := out.Write(res.output); err != nil {
 						return 2
 					}
@@ -469,7 +490,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			}
 			sameEp := res.epoch == s.epoch
 			cur := res.epoch == s.epoch && !s.shutdown
-			valid := s.catalog.valid(res.proofs)
+			valid := s.proofsValid(res.proofs)
 			var editErr error
 			if lane != nil {
 				cur = s.requestCurrent(*lane.active)
@@ -479,7 +500,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				editErr = s.checkEditConfiguration(ctx, res.state.editConfiguration)
 				cancel()
 				cur = s.requestCurrent(*lane.active)
-				valid = editErr == nil && s.catalog.valid(res.proofs)
+				valid = editErr == nil && s.proofsValid(res.proofs)
 			}
 			outcome := "discarded"
 			if cur && valid && !res.canceled && (lane == nil || !lane.canceled) {

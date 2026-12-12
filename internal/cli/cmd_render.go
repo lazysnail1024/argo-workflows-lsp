@@ -222,10 +222,19 @@ func openCustomRenderOutput(path string) (*customRenderOutput, error) {
 		return nil, err
 	}
 	info, se := f.Stat()
+	entries, re := f.ReadDir(1)
 	_ = f.Close()
 	if se != nil {
 		_ = root.Close()
 		return nil, se
+	}
+	if re != nil && !errors.Is(re, io.EOF) {
+		_ = root.Close()
+		return nil, re
+	}
+	if len(entries) != 0 {
+		_ = root.Close()
+		return nil, errors.New("output directory must be empty")
 	}
 	out := &customRenderOutput{root: root, path: path, real: realPath, identity: info}
 	if err := out.check(); err != nil {

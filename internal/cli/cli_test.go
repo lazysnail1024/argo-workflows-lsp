@@ -111,3 +111,21 @@ func TestDiagnosticFlagsLogLevelAndProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestTLAOpenCustomRenderOutputRejectsNonEmpty(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "existing.yaml"), []byte("kind: Workflow\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := openCustomRenderOutput(dir)
+	if err == nil {
+		_ = out.root.Close()
+		t.Fatal("expected openCustomRenderOutput to reject non-empty directory")
+	}
+	emptyDir := t.TempDir()
+	out, err = openCustomRenderOutput(emptyDir)
+	if err != nil {
+		t.Fatalf("expected openCustomRenderOutput to accept empty directory, got %v", err)
+	}
+	_ = out.root.Close()
+}

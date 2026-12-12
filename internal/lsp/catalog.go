@@ -1074,6 +1074,7 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 				c.facts.Restore(ctx, workspace.Workspace{Documents: []workspace.Document{doc}})
 			}
 			docs = append(docs, doc)
+			proofs = append(proofs, catalogProof{buffers: map[source.URI]source.Revision{source.URI(addr): buffers[addr].snapshot.Revision()}})
 		}
 	}
 	return docs, proofs, nil
@@ -1081,6 +1082,9 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 
 func (c *catalog) validLocked(proofs []catalogProof) bool {
 	return !slices.ContainsFunc(proofs, func(proof catalogProof) bool {
+		if proof.root == "" {
+			return false
+		}
 		r := c.roots[proof.root]
 		if r == nil || r.epoch != proof.epoch {
 			return true
@@ -1391,8 +1395,10 @@ func (c *catalog) discoverRoot(r *catalogRoot) bool {
 					}
 					obs := r.membership.Seen(f.seen)
 					f.seen = r.membership.Observe()
-					if !f.opened && !obs && !c.queue.Pending(uri) {
+					if added || (!f.opened && !obs && !c.queue.Pending(uri)) {
 						c.mark(uri, shared.Background, false)
+					} else {
+						c.refreshReadiness(uri)
 					}
 				}
 			}

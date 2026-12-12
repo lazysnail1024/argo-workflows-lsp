@@ -302,13 +302,13 @@ func (r RenderRequest) Inputs(ctx context.Context, executable string) (map[strin
 		if !before.Mode().IsRegular() || before.Size() > remaining {
 			return fmt.Errorf("render input invalid or exceeds 128 MiB: %s", abs)
 		}
-		f, err := os.Open(abs)
+		f, err := openConfig(abs)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
 		opened, sErr := f.Stat()
-		if sErr != nil || !os.SameFile(before, opened) {
+		if sErr != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) || opened.Size() != before.Size() || !opened.ModTime().Equal(before.ModTime()) {
 			return fmt.Errorf("render input changed while opening: %s", abs)
 		}
 		h := sha256.New()
@@ -322,9 +322,10 @@ func (r RenderRequest) Inputs(ctx context.Context, executable string) (map[strin
 		if remaining < 0 {
 			return errors.New("render input provenance exceeds 128 MiB")
 		}
+		fAfter, fErr := f.Stat()
 		after, sErr := os.Stat(abs)
 		afterReal, realErr := filepath.EvalSymlinks(abs)
-		if sErr != nil || realErr != nil || real != afterReal || !os.SameFile(opened, after) || opened.Size() != after.Size() || !opened.ModTime().Equal(after.ModTime()) {
+		if fErr != nil || sErr != nil || realErr != nil || real != afterReal || !after.Mode().IsRegular() || !os.SameFile(opened, after) || fAfter.Size() != opened.Size() || !fAfter.ModTime().Equal(opened.ModTime()) || after.Size() != fAfter.Size() || !after.ModTime().Equal(fAfter.ModTime()) || n != fAfter.Size() {
 			return fmt.Errorf("render input changed while reading: %s", abs)
 		}
 		result[abs], realPaths[abs] = hex.EncodeToString(h.Sum(nil)), real
