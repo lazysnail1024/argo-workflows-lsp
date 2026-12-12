@@ -895,22 +895,44 @@ func TestTLATraceSchedulerConformance(t *testing.T) {
 		okL(t, json.Unmarshal(r3.Result, &actions))
 		assertL(t, len(actions) > 0 && actions[0].Data != nil, "expected quickfix token from codeAction")
 
-		// Oversized (>5 MiB) didChange marks wf.yaml unavailable and drops pending actions.
-		oversized := strings.Repeat("a", 5*1024*1024+64)
+		// Normal didChange at version 3: commitBuffer retains s.actions; actions.go:189 rejects stale token via docVersion/revision.
 		client.sendRaw(M{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": M{
 			"textDocument":   M{"uri": wfURI, "version": 3},
-			"contentChanges": []M{{"text": oversized}},
+			"contentChanges": []M{{"text": wfText + "# edited\n"}},
 		}})
 		client.waitEvent("change")
 
-		// Req 4: codeAction/resolve with stale token on unavailable buffer MUST fail with -32801.
+		// Req 4: codeAction/resolve with version-2 token after normal edit MUST fail with -32801.
 		id4 := client.sendReq("codeAction/resolve", wfURI, M{
 			"title": actions[0].Title,
 			"kind":  "quickfix",
 			"data":  M{"token": actions[0].Data.Token},
 		}, false)
 		isErr, code = respErrorCode(t, client.waitResp(strconv.Itoa(id4)))
-		assertL(t, isErr && code == -32801, "req 4: expected -32801 on codeAction/resolve after >5 MiB change, got err=%v code=%d", isErr, code)
+		assertL(t, isErr && code == -32801, "req 4: expected -32801 on codeAction/resolve after normal edit, got err=%v code=%d", isErr, code)
+		client.waitEvent("finish")
+
+		// Incremental oversized (>5 MiB) didChange marks wf.yaml unavailable and drops pending actions.
+		oversized := strings.Repeat("a", 5*1024*1024+64)
+		client.sendRaw(M{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": M{
+			"textDocument": M{"uri": wfURI, "version": 4},
+			"contentChanges": []M{{
+				"range": M{"start": M{"line": 0, "character": 0}, "end": M{"line": 0, "character": 0}},
+				"text":  oversized,
+			}},
+		}})
+		ovEv := client.waitEvent("change")
+		assertL(t, !ovEv.WholeChange && ovEv.OverBudget && ovEv.Unavailable,
+			"expected incremental over-budget change event (whole=false, overBudget=true, unavailable=true), got %+v", ovEv)
+
+		// Req 5: codeAction/resolve with stale token on unavailable buffer MUST fail with -32801.
+		id5 := client.sendReq("codeAction/resolve", wfURI, M{
+			"title": actions[0].Title,
+			"kind":  "quickfix",
+			"data":  M{"token": actions[0].Data.Token},
+		}, false)
+		isErr, code = respErrorCode(t, client.waitResp(strconv.Itoa(id5)))
+		assertL(t, isErr && code == -32801, "req 5: expected -32801 on codeAction/resolve after incremental >5 MiB change, got err=%v code=%d", isErr, code)
 		client.waitEvent("finish")
 
 		trace := client.shutdownAndClose()
@@ -948,7 +970,7 @@ func TestTLATraceSchedulerConformance(t *testing.T) {
 		// Negative control 3: corrupt codeAction/resolve on unavailable buffer to claim result 0.
 		badResolve := cloneTraceRecords(trace)
 		for _, rec := range badResolve {
-			if rec["op"] == "finish" && int(rec["id"].(float64)) == id4 {
+			if rec["op"] == "finish" && int(rec["id"].(float64)) == id5 {
 				rec["kind"] = "result"
 				rec["code"] = 0
 				break
@@ -956,6 +978,21 @@ func TestTLATraceSchedulerConformance(t *testing.T) {
 		}
 		assertTLATraceRejected(t, tc, "Trace_LSPScheduler.tla", "Trace_LSPScheduler.cfg",
 			"CodeActionResolveOnUnavailableBuffer", badResolve, "Invariant Inv_TraceConforms is violated.")
+
+		// Negative control 4: corrupt Go post-state unavailable=false on over-budget incremental change
+		// (proves non-circular pre-accept overBudget catches Go budget enforcement regressions).
+		badBudget := cloneTraceRecords(trace)
+		mutatedBudget := false
+		for _, rec := range badBudget {
+			if rec["op"] == "change" && rec["overBudget"] == true {
+				rec["unavailable"] = false
+				mutatedBudget = true
+				break
+			}
+		}
+		assertL(t, mutatedBudget, "expected change event with overBudget=true")
+		assertTLATraceRejected(t, tc, "Trace_LSPScheduler.tla", "Trace_LSPScheduler.cfg",
+			"OverBudgetIncrementalChangeNotRefused", badBudget, "Invariant Inv_TraceConforms is violated.")
 	})
 }
 
@@ -1005,6 +1042,18 @@ func newTracedUnscannedCatalog(t *testing.T, root, cfgText string) (*catalog, *c
 	return c, r, s, sel.Target.ID
 }
 
+func (r *catalogTraceRecorder) appendRecord(m map[string]any) {
+	r.mu.Lock()
+	r.records = append(r.records, m)
+	r.mu.Unlock()
+}
+
+func (r *catalogTraceRecorder) snapshotRecords() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return cloneTraceRecords(r.records)
+}
+
 func (r *catalogTraceRecorder) appendHookEvent(ev catalogTraceEvent) {
 	m := map[string]any{"op": ev.Op}
 	if ev.URI != "" {
@@ -1034,6 +1083,13 @@ func (r *catalogTraceRecorder) appendHookEvent(ev catalogTraceEvent) {
 		slices.Sort(aliases)
 		m["matchURIs"] = aliases
 	default:
+		if ev.Op == "openBuffer" || ev.Op == "changeBuffer" {
+			content := 1
+			if strings.Contains(ev.Text, "needle") {
+				content = 2
+			}
+			m["content"] = content
+		}
 		m["known"] = ev.Known
 		m["unknown"] = ev.Unknown
 		m["pending"] = ev.Pending
@@ -1046,42 +1102,10 @@ func (r *catalogTraceRecorder) appendHookEvent(ev catalogTraceEvent) {
 	r.records = append(r.records, m)
 }
 
-func (r *catalogTraceRecorder) snapshotReadiness(op, realURI, worker string, extra map[string]any) {
-	r.c.locked(func() {
-		rr := r.c.roots[r.root]
-		m := map[string]any{
-			"op":              op,
-			"known":           rr.known,
-			"unknown":         rr.unknown,
-			"pending":         rr.pending,
-			"members":         rr.members[r.targetID],
-			"unreadyTarget":   rr.unready[r.targetID],
-			"unreadyNoTarget": rr.unready[""],
-			"scopeReady":      r.c.scopeReadyLocked(rr, r.targetID),
-			"queryFilesLen":   len(r.c.queryFiles),
-		}
-		if realURI != "" {
-			m["uri"] = r.uriMap[realURI]
-		}
-		if worker != "" {
-			m["worker"] = worker
-		}
-		for k, v := range extra {
-			m[k] = v
-		}
-		r.mu.Lock()
-		r.records = append(r.records, m)
-		r.mu.Unlock()
-	})
-}
-
 func (r *catalogTraceRecorder) popAs(t *testing.T, worker string) shared.WorkTicket {
 	t.Helper()
-	job := popJob(t, r.c)
-	r.mu.Lock()
-	r.workerNames[job] = worker
-	r.mu.Unlock()
-	r.snapshotReadiness("workerPop", string(job.URI), worker, nil)
+	job, ok := r.c.popNext(worker)
+	assertL(t, ok, "expected queued catalog work for %s", worker)
 	return job
 }
 
@@ -1121,6 +1145,11 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 		c.traceHook = &catalogTraceHook{
 			targetID:    targetID,
 			symPageSize: 1,
+			onPop: func(job shared.WorkTicket, worker string) {
+				rec.mu.Lock()
+				rec.workerNames[job] = worker
+				rec.mu.Unlock()
+			},
 			workerName: func(job shared.WorkTicket) string {
 				rec.mu.Lock()
 				defer rec.mu.Unlock()
@@ -1145,7 +1174,7 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 		// 1. Pass 1 discovery observes u1 (known=1, unknown=1, pending=1, unreadyNoTarget=1).
 		_ = c.discoverRoot(r)
 
-		// 2. Worker w1 pops u1 and runs real c.process(w1Job), pausing right before defer c.complete(w1Job).
+		// 2. Worker w1 pops u1 (via catalog.popNext hook) and runs real c.process(w1Job), pausing before c.complete.
 		w1Job := rec.popAs(t, "w1")
 		assertL(t, string(w1Job.URI) == u1URI, "expected w1 to pop u1")
 		go func() {
@@ -1154,17 +1183,16 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 		}()
 		<-w1Paused
 
-		// 3. Delete u1 on disk and handle watcher delete -> retires w1 while w1 is at pc="Done".
+		// 3. Delete u1 on disk and handle watcher delete (hook emitted inside catalog.diskEvent).
 		okL(t, os.Remove(u1Path))
-		rec.records = append(rec.records, map[string]any{"op": "diskToggleDelete", "uri": "u1", "present": false})
+		rec.appendRecord(map[string]any{"op": "diskToggleDelete", "uri": "u1", "present": false})
 		c.locked(func() { c.diskEvent(source.URI(u1URI), true) })
-		rec.snapshotReadiness("watcherDelete", u1URI, "", nil)
 
 		// 4. Finish pass 1 after watcherDelete (r.pending=0 -> r.reported=true), then recreate u1
 		//    and trigger pass 2 discovery BEFORE retired w1 completes.
 		c.locked(func() { c.finishPass(r) })
 		writeL(t, u1Path, nonMatchYAML)
-		rec.records = append(rec.records, map[string]any{"op": "diskToggleDelete", "uri": "u1", "present": true})
+		rec.appendRecord(map[string]any{"op": "diskToggleDelete", "uri": "u1", "present": true})
 		c.locked(func() {
 			r.nextPass = time.Now().Add(-time.Second)
 		})
@@ -1179,7 +1207,7 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 		c.locked(func() { c.finishPass(r) })
 		assertL(t, c.scopeReady(root, targetID), "expected scope ready after retired worker rerun completed")
 
-		trace := cloneTraceRecords(rec.records)
+		trace := rec.snapshotRecords()
 		if !hasTLA {
 			return
 		}
@@ -1230,6 +1258,11 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 		c.traceHook = &catalogTraceHook{
 			targetID:    targetID,
 			symPageSize: 1,
+			onPop: func(job shared.WorkTicket, worker string) {
+				rec.mu.Lock()
+				rec.workerNames[job] = worker
+				rec.mu.Unlock()
+			},
 			workerName: func(job shared.WorkTicket) string {
 				rec.mu.Lock()
 				defer rec.mu.Unlock()
@@ -1247,27 +1280,26 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 			},
 		}
 
-		// 1. Discover and index u1 (non-matching symbol "library").
+		// 1. Discover and index u1 (non-matching symbol "work").
 		_ = c.discoverRoot(r)
 		j1 := rec.popAs(t, "w1")
 		c.process(j1)
 		c.locked(func() { c.finishPass(r) })
 
 		// 2. Bug #5a: workspaceSymbols scans page 1 (u1, 0 matches), then u2 is added via openBuffer
-		//    before symFinish -> MUST return ErrQueryChanged!
+		//    (hook emitted inside catalog.syncInputs) before symFinish -> MUST return ErrQueryChanged!
 		openedU2 := false
 		afterPage = func(next int) {
 			if !openedU2 && next == 1 {
 				openedU2 = true
 				openDocL(t, &s, u2URI, matchYAML)
-				rec.snapshotReadiness("openBuffer", u2URI, "", map[string]any{"content": 2})
 			}
 		}
 		_, _, symErr := c.workspaceSymbols(timeoutL(t), "needle", workspaceSymbolWorkLimit)
 		assertL(t, errors.Is(symErr, index.ErrQueryChanged), "Bug #5a: expected ErrQueryChanged after addFile during pagination, got %v", symErr)
 		afterPage = nil
 
-		// 3. Index u2 (matching symbol "needle-lib") and run a clean two-page workspaceSymbols query.
+		// 3. Index u2 (matching symbol "needle-work") and run a clean two-page workspaceSymbols query.
 		j2 := rec.popAs(t, "w2")
 		c.process(j2)
 		items, proofs, symErr := c.workspaceSymbols(timeoutL(t), "needle", workspaceSymbolWorkLimit)
@@ -1282,14 +1314,13 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 			if !mutatedU1 && next == 1 {
 				mutatedU1 = true
 				openDocL(t, &s, u1URI, matchYAML)
-				rec.snapshotReadiness("openBuffer", u1URI, "", map[string]any{"content": 2})
 			}
 		}
 		_, _, symErr = c.workspaceSymbols(timeoutL(t), "needle", workspaceSymbolWorkLimit)
 		assertL(t, errors.Is(symErr, index.ErrQueryChanged), "Bug #5b: expected ErrQueryChanged after non-matching file mutated mid-page, got %v", symErr)
 		afterPage = nil
 
-		trace := cloneTraceRecords(rec.records)
+		trace := rec.snapshotRecords()
 		if !hasTLA {
 			return
 		}
@@ -1323,6 +1354,122 @@ func TestTLATraceCatalogConformance(t *testing.T) {
 		assertL(t, mut, "expected symPage with ok=false after non-matching->matching mutation")
 		assertTLATraceRejected(t, tc, "Trace_LSPCatalog.tla", "Trace_LSPCatalog.cfg",
 			"WorkspaceSymbolsAllowsMidPageMutation_Bug5b", badMutate, "Invariant Inv_TraceConforms is violated.")
+	})
+
+	t.Run("LiveWorkerLoopDiscoveryOpenChangeCloseAndSymbols", func(t *testing.T) {
+		root := t.TempDir()
+		_, u1URI := writeURIL(t, root, "a.yaml", nonMatchYAML)
+		_, u2URI := writeURIL(t, root, "b.yaml", matchYAML)
+		c, r, s, targetID := newTracedUnscannedCatalog(t, root, testCfgClosed)
+		r.checked = time.Now()
+
+		rec := &catalogTraceRecorder{
+			uriMap:      map[string]string{u1URI: "u1", u2URI: "u2"},
+			workerNames: map[shared.WorkTicket]string{},
+			c:           c,
+			root:        root,
+			targetID:    targetID,
+			records: []map[string]any{{
+				"op":          "init",
+				"uris":        []string{"u1", "u2"},
+				"workers":     []string{"w1", "w2"},
+				"targetID":    targetID,
+				"maxEpoch":    8,
+				"maxStamp":    16,
+				"maxSerial":   32,
+				"diskPresent": []string{"u1", "u2"},
+				"matchInit":   []string{"u2"},
+			}},
+		}
+		c.traceHook = &catalogTraceHook{
+			workers:     2,
+			targetID:    targetID,
+			symPageSize: 1,
+			onPop: func(job shared.WorkTicket, worker string) {
+				rec.mu.Lock()
+				rec.workerNames[job] = worker
+				rec.mu.Unlock()
+			},
+			workerName: func(job shared.WorkTicket) string {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				return rec.workerNames[job]
+			},
+			onEvent: func(ev catalogTraceEvent) {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				rec.appendHookEvent(ev)
+			},
+		}
+
+		// Launch real catalog.discover() and 2 live catalog.worker() goroutines.
+		okL(t, c.Start(context.Background()))
+		closed := false
+		closeCatalog := func() {
+			if !closed {
+				closed = true
+				okL(t, c.Close(timeoutL(t)))
+			}
+		}
+		t.Cleanup(closeCatalog)
+
+		waitSettled := func() {
+			t.Helper()
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				settled := false
+				c.locked(func() {
+					rr := c.roots[root]
+					settled = rr != nil && rr.reported && rr.pending == 0 && c.scopeReadyLocked(rr, targetID)
+				})
+				if settled {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for live catalog workers to settle")
+		}
+
+		// 1. Live discover() + live worker() goroutines index both u1 and u2 from disk.
+		waitSettled()
+		items, proofs, symErr := c.workspaceSymbols(timeoutL(t), "needle", workspaceSymbolWorkLimit)
+		okL(t, symErr)
+		assertL(t, len(items) == 1 && items[0].Location.URI == u2URI && c.valid(proofs),
+			"expected live workers to index u2 match, got %+v", items)
+
+		// 2. Open u1 with matching content -> live worker() wakes via queue.Wake() and indexes overlay.
+		openDocL(t, &s, u1URI, matchYAML)
+		waitSettled()
+		items, proofs, symErr = c.workspaceSymbols(timeoutL(t), "needle", workspaceSymbolWorkLimit)
+		okL(t, symErr)
+		assertL(t, len(items) == 2 && c.valid(proofs),
+			"expected live workers to index opened u1 match alongside u2, got %+v", items)
+
+		// 3. Change u1 back to non-matching content -> live worker() re-indexes overlay.
+		acceptL(t, &s, "textDocument/didChange", M{
+			"textDocument":   M{"uri": u1URI, "version": 2},
+			"contentChanges": []M{{"text": nonMatchYAML}},
+		})
+		waitSettled()
+		items, proofs, symErr = c.workspaceSymbols(timeoutL(t), "needle", workspaceSymbolWorkLimit)
+		okL(t, symErr)
+		assertL(t, len(items) == 1 && items[0].Location.URI == u2URI && c.valid(proofs),
+			"expected live workers to drop u1 match after didChange, got %+v", items)
+
+		// 4. Close u1 -> live worker() falls back to disk content and settles cleanly.
+		acceptL(t, &s, "textDocument/didClose", M{"textDocument": M{"uri": u1URI}})
+		waitSettled()
+
+		// Join all live worker/discover goroutines before snapshotting trace.
+		closeCatalog()
+
+		trace := rec.snapshotRecords()
+		assertL(t, len(trace) >= 20, "expected full live worker trace, got only %d steps", len(trace))
+		if !hasTLA {
+			return
+		}
+		assertTLATracePassed(t, tc, "Trace_LSPCatalog.tla", "Trace_LSPCatalog.cfg",
+			"Catalog/LiveWorkerLoop", trace)
 	})
 }
 

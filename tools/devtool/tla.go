@@ -361,7 +361,7 @@ func cmdVerifyTLA(args []string) {
 	traceDurationMs := int64(0)
 	if runTraces {
 		start := time.Now()
-		cmd := exec.Command("go", "test", "-mod=readonly", "-count=1", "-run", "^TestTLATrace", "./internal/lsp")
+		cmd := exec.Command("go", "test", "-mod=readonly", "-race", "-count=1", "-run", "^TestTLATrace", "./internal/lsp")
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(),
 			"ARGO_TLA_VERIFY=1",

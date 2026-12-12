@@ -42,14 +42,11 @@ VARIABLES
     \* Expansion budget (expansionKey)
     expNodes,       \* Nat
     expAdmitted,    \* SUBSET ProjID
-    expErr,         \* BOOLEAN
-
-    \* Witness flags for identity & completeness safety
-    staleRestore    \* BOOLEAN: Restore matched wrong (rev, text)
+    expErr          \* BOOLEAN
 
 vars == <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
           invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-          expNodes, expAdmitted, expErr, staleRestore>>
+          expNodes, expAdmitted, expErr>>
 
 NoDoc == [present |-> FALSE, rev |-> 0, text |-> 0, textSize |-> 0,
           complete |-> TRUE, costText |-> 0, costNodes |-> 0, projs |-> {}]
@@ -86,7 +83,6 @@ Init ==
     /\ expNodes = 0
     /\ expAdmitted = {}
     /\ expErr = FALSE
-    /\ staleRestore = FALSE
 
 (* parseView into main invocation (facts.go:89-111); documents may be incomplete *)
 ParseIntoMain(u, rev, txt, sz, comp) ==
@@ -98,7 +94,7 @@ ParseIntoMain(u, rev, txt, sz, comp) ==
        ELSE
            /\ UNCHANGED <<invViews, invBytes>>
     /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
-                   invProjs, wViews, wProjs, wBytes, expNodes, expAdmitted, expErr, staleRestore>>
+                   invProjs, wViews, wProjs, wBytes, expNodes, expAdmitted, expErr>>
 
 (* Deterministic graphNodes cost for (snap, ver), matching Go's projKey{snap, ver} *)
 ProjGraphNodes(snap, ver) ==
@@ -127,7 +123,7 @@ ProjectIntoMain(snap, ver) ==
                  /\ invProjs' = invProjs \cup {pk}
                  /\ UNCHANGED expErr
     /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
-                   invViews, invBytes, wViews, wProjs, wBytes, staleRestore>>
+                   invViews, invBytes, wViews, wProjs, wBytes>>
 
 (* project cache-hit path (facts.go:190-195): restored or merged projections *)
 (* STILL invoke admitProjection(ctx, key, v.graphNodes) and enforce budget!  *)
@@ -144,7 +140,7 @@ ProjectHitMain(pk) ==
            /\ expAdmitted' = expAdmitted \cup {pk}
            /\ UNCHANGED expErr
     /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
-                   invViews, invProjs, invBytes, wViews, wProjs, wBytes, staleRestore>>
+                   invViews, invProjs, invBytes, wViews, wProjs, wBytes>>
 
 (* Parse + project into parallel worker invocation with non-zero gNodes      *)
 (* (cli/cmd_check.go:133-146); note worker does not share main expAdmitted.  *)
@@ -159,7 +155,7 @@ WorkerParseAndProject(u, rev, txt, sz, comp, ver) ==
           ELSE
               /\ UNCHANGED <<wViews, wBytes, wProjs>>
        /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
-                      invViews, invProjs, invBytes, expNodes, expAdmitted, expErr, staleRestore>>
+                      invViews, invProjs, invBytes, expNodes, expAdmitted, expErr>>
 
 (* MergeInvocation(dst=main, src=worker) (facts.go:44-63) *)
 MergeWorkerIntoMain ==
@@ -176,7 +172,7 @@ MergeWorkerIntoMain ==
           /\ wProjs' = {p \in wProjs : p.snap # s}
           /\ wBytes' = wBytes - s.textSize
           /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore,
-                         expNodes, expAdmitted, expErr, staleRestore>>
+                         expNodes, expAdmitted, expErr>>
 
 (* Phase 1 of CaptureFacts -> Store (outside s.mu): facts.go:506-562.       *)
 (* Rejects incomplete documents (complete = FALSE) and oversized costs.      *)
@@ -197,7 +193,7 @@ CaptureStart(snap) ==
                   /\ pendingStore' = pendingStore \cup {rec}
                   /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes,
                                  invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                                 expNodes, expAdmitted, expErr, staleRestore>>
+                                 expNodes, expAdmitted, expErr>>
               ELSE
                   UNCHANGED vars
 
@@ -220,7 +216,7 @@ StoreCommit(rec) ==
           /\ fsCostNodes' = ev.nodes + rec.costNodes
           /\ pendingStore' = pendingStore \ {rec}
           /\ UNCHANGED <<invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                         expNodes, expAdmitted, expErr, staleRestore>>
+                         expNodes, expAdmitted, expErr>>
 
 (* FactStore.Restore (acquires s.mu): facts.go:576-609.                     *)
 (* Matches exact (uri, reqRev, reqText) identity before restoring view or   *)
@@ -242,9 +238,8 @@ RestoreFromStore(u, reqRev, reqText, ver) ==
                         /\ invViews' = invViews \cup {snap}
                         /\ invBytes' = IF already THEN invBytes ELSE invBytes + d.textSize
                         /\ invProjs' = invProjs \cup matchProjs
-                        /\ staleRestore' = (staleRestore \/ snap.rev # reqRev \/ snap.text # reqText)
                     ELSE
-                        /\ UNCHANGED <<invViews, invBytes, invProjs, staleRestore>>
+                        /\ UNCHANGED <<invViews, invBytes, invProjs>>
                  /\ UNCHANGED <<fsEntries, fsCostText, fsCostNodes, pendingStore,
                                 wViews, wProjs, wBytes, expNodes, expAdmitted, expErr>>
 
@@ -256,7 +251,7 @@ DeleteFromStore(u) ==
           /\ fsCostText' = fsCostText - d.costText
           /\ fsCostNodes' = fsCostNodes - d.costNodes
           /\ UNCHANGED <<pendingStore, invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                         expNodes, expAdmitted, expErr, staleRestore>>
+                         expNodes, expAdmitted, expErr>>
 
 ClearStore ==
     /\ fsOrder # <<>>
@@ -265,7 +260,7 @@ ClearStore ==
     /\ fsCostText' = 0
     /\ fsCostNodes' = 0
     /\ UNCHANGED <<pendingStore, invViews, invProjs, invBytes, wViews, wProjs, wBytes,
-                   expNodes, expAdmitted, expErr, staleRestore>>
+                   expNodes, expAdmitted, expErr>>
 
 ResetInvocation ==
     /\ (invViews # {} \/ expNodes > 0 \/ expErr)
@@ -275,7 +270,7 @@ ResetInvocation ==
     /\ expNodes' = 0
     /\ expAdmitted' = {}
     /\ expErr' = FALSE
-    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore, wViews, wProjs, wBytes, staleRestore>>
+    /\ UNCHANGED <<fsEntries, fsOrder, fsCostText, fsCostNodes, pendingStore, wViews, wProjs, wBytes>>
 
 Next ==
     \/ \E u \in URIs, rev \in 1..2, txt \in Texts, sz \in 1..2, comp \in BOOLEAN :
@@ -325,14 +320,44 @@ Inv_NoOrphanProjections ==
     /\ \A p \in invProjs : p.snap \in invViews
     /\ \A p \in wProjs : p.snap \in wViews
 
+RECURSIVE SumViewBytes(_)
+SumViewBytes(S) ==
+    IF S = {} THEN 0
+    ELSE LET x == CHOOSE y \in S : TRUE
+         IN x.textSize + SumViewBytes(S \ {x})
+
+RECURSIVE SumExpNodes(_)
+SumExpNodes(S) ==
+    IF S = {} THEN 0
+    ELSE LET x == CHOOSE y \in S : TRUE
+         IN x.graphNodes + SumExpNodes(S \ {x})
+
 Inv_InvocationBudgets ==
+    /\ invBytes = SumViewBytes(invViews)
     /\ invBytes >= 0 /\ invBytes <= MaxInvBytes
+    /\ wBytes = SumViewBytes(wViews)
     /\ wBytes >= 0 /\ wBytes <= MaxInvBytes
+    /\ expNodes = SumExpNodes(expAdmitted)
     /\ expNodes >= 0 /\ expNodes <= MaxExpNodes
 
 Inv_StoredAlwaysComplete ==
-    /\ \A u \in URIs : fsEntries[u].present => fsEntries[u].complete
-    /\ \A rec \in pendingStore : rec.complete
-    /\ ~staleRestore
+    /\ \A u \in URIs : fsEntries[u].present =>
+           /\ fsEntries[u].complete
+           /\ \A p \in fsEntries[u].projs :
+                  /\ p.snap.uri = u
+                  /\ p.snap.rev = fsEntries[u].rev
+                  /\ p.snap.text = fsEntries[u].text
+                  /\ p.snap.textSize = fsEntries[u].textSize
+                  /\ p.snap.complete
+                  /\ p.graphNodes = ProjGraphNodes(p.snap, p.ver)
+    /\ \A rec \in pendingStore :
+           /\ rec.complete
+           /\ \A p \in rec.projs :
+                  /\ p.snap.uri = rec.uri
+                  /\ p.snap.rev = rec.rev
+                  /\ p.snap.text = rec.text
+                  /\ p.snap.complete
+    /\ \A p \in invProjs : p.graphNodes = ProjGraphNodes(p.snap, p.ver)
+    /\ \A p \in wProjs : p.graphNodes = ProjGraphNodes(p.snap, p.ver)
 
 =============================================================================

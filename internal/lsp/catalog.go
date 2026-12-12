@@ -85,6 +85,10 @@ func (c *catalog) scopeReady(r, t string) bool {
 	return lockVal(&c.mu, func() bool { return c.scopeReadyLocked(c.roots[r], t) })
 }
 func (c *catalog) emitTraceLocked(op string, uri source.URI, worker string, r *catalogRoot) {
+	c.emitTraceContentLocked(op, uri, worker, r, "")
+}
+
+func (c *catalog) emitTraceContentLocked(op string, uri source.URI, worker string, r *catalogRoot, text string) {
 	if c.traceHook == nil || c.traceHook.onEvent == nil {
 		return
 	}
@@ -92,6 +96,7 @@ func (c *catalog) emitTraceLocked(op string, uri source.URI, worker string, r *c
 		Op:            op,
 		URI:           uri,
 		Worker:        worker,
+		Text:          text,
 		QueryFilesLen: len(c.queryFiles),
 	}
 	if r == nil {
@@ -303,6 +308,7 @@ func (c *catalog) syncInputs(s *session, m message) {
 			if _, ok := s.buffers[string(uri)]; !ok && f.opened {
 				f.opened, f.blocked, f.seen = false, false, c.roots[root].membership.Observe()
 				c.mark(uri, shared.Related, true)
+				c.emitTraceLocked("closeBuffer", uri, "", c.roots[root])
 			}
 		}
 	}
@@ -310,6 +316,7 @@ func (c *catalog) syncInputs(s *session, m message) {
 		uri, root := source.URI(addr), c.rootFor(source.URI(addr))
 		if p, _ := filePath(addr); root != "" && filepath.Base(p) != ".argo-workflows-ls.yaml" {
 			if f, _ := c.ensureFile(uri, root, &c.roots[root].problem); f != nil && !(f.opened && f.revision == b.snapshot.Revision() && f.blocked == (b.unavailable != "")) {
+				wasOpened := f.opened
 				f.opened = true
 				f.revision = b.snapshot.Revision()
 				f.blocked = b.unavailable != ""
@@ -325,6 +332,11 @@ func (c *catalog) syncInputs(s *session, m message) {
 					c.mark(uri, shared.Current, true)
 					if len(c.roots[root].priority) < 64 {
 						c.roots[root].priority[filepath.Dir(p)] = true
+					}
+					if !wasOpened {
+						c.emitTraceContentLocked("openBuffer", uri, "", c.roots[root], b.snapshot.Text())
+					} else {
+						c.emitTraceContentLocked("changeBuffer", uri, "", c.roots[root], b.snapshot.Text())
 					}
 				}
 			}
@@ -347,6 +359,7 @@ func (c *catalog) diskEvent(uri source.URI, deleted bool) {
 	}
 	if deleted {
 		c.remove(uri)
+		c.emitTraceLocked("watcherDelete", uri, "", c.roots[root])
 		return
 	}
 	p, err := filePath(string(uri))
@@ -360,6 +373,7 @@ func (c *catalog) diskEvent(uri source.URI, deleted bool) {
 			f.seen = c.roots[root].membership.Observe()
 			c.documents.Invalidate(uri)
 			c.mark(uri, shared.Related, true)
+			c.emitTraceLocked("watcherModify", uri, "", c.roots[root])
 		}
 	}
 }
@@ -464,9 +478,31 @@ func (c *catalog) affected(uris []source.URI) {
 	}
 }
 
+func (c *catalog) popNext(worker string) (shared.WorkTicket, bool) {
+	if c.traceHook != nil {
+		var t shared.WorkTicket
+		var ok bool
+		c.locked(func() {
+			t, ok = c.queue.Pop()
+			if ok {
+				if c.traceHook.onPop != nil {
+					c.traceHook.onPop(t, worker)
+				}
+				c.emitTraceLocked("workerPop", t.URI, c.traceWorkerName(t), nil)
+			}
+		})
+		return t, ok
+	}
+	return c.queue.Pop()
+}
+
 func (c *catalog) worker() {
+	c.workerLoop("")
+}
+
+func (c *catalog) workerLoop(name string) {
 	for c.ctx.Err() == nil {
-		if t, ok := c.queue.Pop(); ok {
+		if t, ok := c.popNext(name); ok {
 			c.process(t)
 			continue
 		}
@@ -576,6 +612,7 @@ func (c *catalog) process(job shared.WorkTicket) {
 		unchanged := f.hash == hash && f.config == r.identity && f.target.ID == doc.Target.ID && f.problem == ""
 		if c.stale(uri, f, r, stamp, epoch) || (unchanged && !f.invalidated) {
 			stopped = true
+			c.emitTraceLocked("workerIndexBegin", uri, worker, r)
 			return
 		}
 		if ticket, err = c.index.Begin(uri, index.Scope(doc.Target.ID), snap.Revision()); err == nil {
@@ -1061,11 +1098,25 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 			indexedURIs = append(indexedURIs, u)
 		}
 	}
+	var docs []workspace.Document
+	var proofs []catalogProof
 	rootReady := false
 	if c != nil && c.index != nil {
 		c.locked(func() {
 			r := c.roots[root]
-			rootReady = r != nil && r.problem == ""
+			if r != nil {
+				p := catalogProof{root: root, epoch: r.epoch}
+				if r.problem == "" {
+					rootReady = true
+					if c.scopeReadyLocked(r, caller.Target.ID) {
+						p.states = map[index.Scope]uint64{scope: c.scopeGeneration(r, caller.Target.ID)}
+					} else {
+						_, st := c.index.Definitions(scope, "")
+						p.scopeGens = map[index.Scope]uint64{scope: st.Generation}
+					}
+				}
+				proofs = append(proofs, p)
+			}
 		})
 	}
 	if rootReady {
@@ -1080,8 +1131,6 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 		}
 	}
 	slices.Sort(indexedURIs)
-	var docs []workspace.Document
-	var proofs []catalogProof
 	for _, u := range indexedURIs {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -1113,20 +1162,30 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 			wantNames = append(wantNames, id[2])
 		}
 	}
+	bufDeps := map[source.URI]bufferProof{}
+	bufExclude := make(map[source.URI]bool, 1+len(exclude)+len(matched))
+	bufExclude[caller.Snapshot.URI()] = true
+	for u := range exclude {
+		bufExclude[u] = true
+	}
+	for u := range matched {
+		bufExclude[u] = true
+	}
 	var pendingOpen []string
 	for addr, b := range buffers {
 		u := source.URI(addr)
-		if u == caller.Snapshot.URI() || exclude[u] || matched[u] {
+		if bufExclude[u] {
+			continue
+		}
+		p, pErr := filePath(addr)
+		if pErr != nil || bestRoot(roots, addr) != root || filepath.Base(p) == ".argo-workflows-ls.yaml" {
 			continue
 		}
 		if b.unavailable != "" {
-			if p, pErr := filePath(addr); pErr == nil && bestRoot(roots, addr) == root && filepath.Base(p) != ".argo-workflows-ls.yaml" {
-				proofs = append(proofs, catalogProof{buffers: map[source.URI]bufferProof{
-					u: {opened: true, unavailable: true, version: b.version, revision: b.snapshot.Revision()},
-				}})
-			}
+			bufDeps[u] = bufferProof{opened: true, unavailable: true, version: b.version, revision: b.snapshot.Revision()}
 			continue
 		}
+		bufDeps[u] = bufferProof{opened: true, version: b.version, revision: b.snapshot.Revision()}
 		text := b.snapshot.Text()
 		if !strings.Contains(text, "WorkflowTemplate") {
 			continue
@@ -1134,10 +1193,6 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 		// Mirrors the literal "WorkflowTemplate" prefilter above: skip open buffers
 		// that cannot declare any requested DNS-label resource name.
 		if allNamesKnown && !slices.ContainsFunc(wantNames, func(name string) bool { return strings.Contains(text, name) }) {
-			continue
-		}
-		p, pErr := filePath(addr)
-		if pErr != nil || bestRoot(roots, addr) != root || filepath.Base(p) == ".argo-workflows-ls.yaml" {
 			continue
 		}
 		if workspace.HelmTemplate(root, p) && helmsource.HasActions(text) {
@@ -1149,6 +1204,13 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 			}
 		}
 		pendingOpen = append(pendingOpen, addr)
+	}
+	if root != "" || len(bufDeps) > 0 {
+		proofs = append(proofs, catalogProof{
+			buffers:       bufDeps,
+			bufferRoot:    root,
+			bufferExclude: bufExclude,
+		})
 	}
 	slices.Sort(pendingOpen)
 	for _, addr := range pendingOpen {
@@ -1174,10 +1236,6 @@ func (c *catalog) documentsForKeys(ctx context.Context, root, override string, r
 				c.facts.Restore(ctx, workspace.Workspace{Documents: []workspace.Document{doc}})
 			}
 			docs = append(docs, doc)
-			b := buffers[addr]
-			proofs = append(proofs, catalogProof{buffers: map[source.URI]bufferProof{
-				source.URI(addr): {opened: true, version: b.version, revision: b.snapshot.Revision()},
-			}})
 		}
 	}
 	return docs, proofs, nil
@@ -1197,6 +1255,12 @@ func (c *catalog) validLocked(proofs []catalogProof) bool {
 		}
 		for sc, gen := range proof.states {
 			if !c.scopeReadyLocked(r, string(sc)) || c.scopeGeneration(r, string(sc)) != gen {
+				return true
+			}
+		}
+		for sc, gen := range proof.scopeGens {
+			_, st := c.index.Definitions(sc, "")
+			if st.Generation != gen {
 				return true
 			}
 		}

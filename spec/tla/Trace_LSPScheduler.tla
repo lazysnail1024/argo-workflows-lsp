@@ -115,7 +115,7 @@ Init ==
     /\ bgW = S!IdleBGWorker
     /\ nextReqID = 1
     /\ responses = [id \in 1..InitEv.maxReqID |-> [count |-> 0, lastKind |-> "", lastCode |-> 0]]
-    /\ lastDiag = [u \in InitURIs |-> [version |-> 0, content |-> 0, local |-> FALSE]]
+    /\ lastDiag = [u \in InitURIs |-> S!InitDiag]
 
 StepInit(ev) ==
     /\ pc = 1

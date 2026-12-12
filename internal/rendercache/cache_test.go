@@ -205,7 +205,7 @@ func TestAuditBug7RenderCacheCrashOrphansRecoverable(t *testing.T) {
 		}
 	})
 
-	t.Run("partial delete crash after removing one artifact is recoverable", func(t *testing.T) {
+	t.Run("deleting=true manifest with all artifacts already unlinked is recoverable while manifest-less empty dir fails closed", func(t *testing.T) {
 		setTempCacheEnv(t)
 		store, err := Create()
 		if err != nil {
@@ -225,21 +225,36 @@ func TestAuditBug7RenderCacheCrashOrphansRecoverable(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		// Simulate Remove crashing after deleting the last file + marker (empty owned chart-<nonce> dir).
+		// Simulate crash after Deleting=true was committed and all listed artifacts were unlinked,
+		// while cache-manifest.json is still intact: Remove MUST recover and finish cleanup.
+		markerPath := filepath.Join(dir, MarkerName)
+		raw, err := os.ReadFile(markerPath)
+		if err != nil {
+			t.Fatalf("read marker: %v", err)
+		}
+		var m manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal marker: %v", err)
+		}
+		m.Deleting = true
+		updated, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal marker: %v", err)
+		}
+		if err := os.WriteFile(markerPath, append(updated, '\n'), 0o600); err != nil {
+			t.Fatalf("write deleting marker: %v", err)
+		}
 		if err := os.Remove(filepath.Join(dir, "helm.stdout")); err != nil {
 			t.Fatalf("remove helm.stdout: %v", err)
 		}
 		if err := os.Remove(filepath.Join(dir, "rendered.yaml")); err != nil {
 			t.Fatalf("remove rendered.yaml: %v", err)
 		}
-		if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil {
-			t.Fatalf("remove marker: %v", err)
-		}
 		if err := Remove(dir); err != nil {
-			t.Fatalf("Remove refused empty crashed chart-<nonce> directory: %v", err)
+			t.Fatalf("Remove refused deleting=true entry with intact manifest: %v", err)
 		}
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Fatalf("expected empty crashed dir removed, stat err=%v", err)
+			t.Fatalf("expected dir removed, stat err=%v", err)
 		}
 	})
 
@@ -302,6 +317,85 @@ func TestAuditBug7RenderCacheCrashOrphansRecoverable(t *testing.T) {
 		}
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatalf("expected mid-delete dir removed, stat err=%v", err)
+		}
+	})
+}
+
+func TestAuditRound2Defect3EmptyDirUnownedAndAtomicCreate(t *testing.T) {
+	t.Run("manifest-less empty chart directory is never reported Owned or deleted", func(t *testing.T) {
+		cacheRoot := setTempCacheEnv(t)
+		renderDir := filepath.Join(cacheRoot, product, "render")
+		emptyChart := filepath.Join(renderDir, "chart-0123456789abcdef0123456789abcdef")
+		if err := os.MkdirAll(emptyChart, 0o700); err != nil {
+			t.Fatalf("mkdir empty chart: %v", err)
+		}
+
+		entries, err := List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 entry, got %+v", entries)
+		}
+		if entries[0].Owned {
+			t.Fatalf("List reported manifest-less empty chart directory as Owned=true: %+v", entries[0])
+		}
+		if err := Remove(emptyChart); err == nil {
+			t.Fatalf("Remove deleted manifest-less empty chart directory without manifest ownership proof")
+		}
+		if _, err := os.Stat(emptyChart); err != nil {
+			t.Fatalf("expected manifest-less empty chart directory to be preserved, stat err=%v", err)
+		}
+	})
+
+	t.Run("staging directory is unowned and Create atomically publishes manifest-bearing chart dir", func(t *testing.T) {
+		cacheRoot := setTempCacheEnv(t)
+		renderDir := filepath.Join(cacheRoot, product, "render")
+		stageDir := filepath.Join(renderDir, ".stage-0123456789abcdef0123456789abcdef")
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			t.Fatalf("mkdir stage: %v", err)
+		}
+		entries, err := List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Owned {
+			t.Fatalf("expected .stage-* dir Owned=false, got %+v", entries)
+		}
+		if err := Remove(stageDir); err == nil {
+			t.Fatalf("expected Remove to refuse .stage-* dir")
+		}
+		if err := os.Remove(stageDir); err != nil {
+			t.Fatalf("cleanup stageDir: %v", err)
+		}
+
+		// Create -> Seal -> List -> Remove verifies atomic rename preserves DirectoryIdentity.
+		store, err := Create()
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(store.Directory, MarkerName)); err != nil {
+			t.Fatalf("expected cache-manifest.json present immediately after Create: %v", err)
+		}
+		if err := store.Write("rendered.yaml", []byte("kind: Workflow\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := store.Seal(); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		dir := store.Directory
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		entries, err = List()
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(entries) != 1 || !entries[0].Owned || entries[0].Directory != dir {
+			t.Fatalf("expected single owned entry after atomic Create+Seal, got %+v", entries)
+		}
+		if err := Remove(dir); err != nil {
+			t.Fatalf("Remove: %v", err)
 		}
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/workspace"
 	"github.com/lazysnail1024/argo-workflows-lsp/internal/worktrace"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
+	protocol "github.com/tliron/glsp/protocol_3_16"
 )
 
 func (s *session) queueRequest(m message) queuedRequest {
@@ -71,7 +73,10 @@ func (s *session) requestCurrent(q queuedRequest) bool {
 		}))
 }
 
-func diskFileUnchanged(path string, dp diskFileProof) bool {
+func diskFileUnchanged(ctx context.Context, path string, dp diskFileProof) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if !dp.exists {
 		cur, err := os.Lstat(path)
 		if !dp.unreadable {
@@ -83,8 +88,8 @@ func diskFileUnchanged(path string, dp diskFileProof) bool {
 		if !cur.Mode().IsRegular() {
 			return true
 		}
-		_, rErr := workspace.ReadText(context.Background(), path)
-		return rErr != nil
+		_, rErr := workspace.ReadText(ctx, path)
+		return rErr != nil && ctx.Err() == nil
 	}
 	cur, err := os.Lstat(path)
 	if err != nil || !cur.Mode().IsRegular() || cur.Size() != dp.size {
@@ -93,7 +98,7 @@ func diskFileUnchanged(path string, dp diskFileProof) bool {
 	if dp.info != nil && (!os.SameFile(cur, dp.info) || !cur.ModTime().Equal(dp.info.ModTime())) {
 		return false
 	}
-	f, err := os.Open(path)
+	f, err := openRegularDiskFile(path)
 	if err != nil {
 		return false
 	}
@@ -103,8 +108,26 @@ func diskFileUnchanged(path string, dp diskFileProof) bool {
 		return false
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, dp.size+1))
-	if err != nil || n != dp.size {
+	buf := make([]byte, 32*1024)
+	var total int64
+	lr := io.LimitReader(f, dp.size+1)
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		n, rErr := lr.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			total += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return false
+		}
+	}
+	if total != dp.size {
 		return false
 	}
 	var sum [32]byte
@@ -116,7 +139,77 @@ func diskFileUnchanged(path string, dp diskFileProof) bool {
 	return err == nil && after.Mode().IsRegular() && os.SameFile(opened, after)
 }
 
-func (s *session) proofsValid(proofs []catalogProof) bool {
+func helmTrackedDirEntry(name string, mode fs.FileMode) bool {
+	if mode.IsDir() {
+		return true
+	}
+	ext := filepath.Ext(name)
+	return ext == ".yaml" || ext == ".yml"
+}
+
+func diskDirUnchanged(ctx context.Context, dir string, dp diskDirProof) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	cur, err := os.Lstat(dir)
+	if !dp.exists {
+		return os.IsNotExist(err)
+	}
+	if err != nil || !cur.IsDir() || cur.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if dp.info != nil && !os.SameFile(cur, dp.info) {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	seen := 0
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return false
+		}
+		name := e.Name()
+		typ := e.Type()
+		if !helmTrackedDirEntry(name, typ) {
+			continue
+		}
+		want, ok := dp.entries[name]
+		if !ok || want != typ {
+			return false
+		}
+		seen++
+	}
+	return seen == len(dp.entries)
+}
+
+func hasDiskProofs(proofs []catalogProof) bool {
+	for _, proof := range proofs {
+		if len(proof.diskFiles) > 0 || len(proof.diskDirs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func diskProofsValid(ctx context.Context, proofs []catalogProof) bool {
+	for _, proof := range proofs {
+		for dir, dp := range proof.diskDirs {
+			if !diskDirUnchanged(ctx, dir, dp) {
+				return false
+			}
+		}
+		for path, dp := range proof.diskFiles {
+			if !diskFileUnchanged(ctx, path, dp) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *session) memoryProofsValid(proofs []catalogProof) bool {
 	if !s.catalog.valid(proofs) {
 		return false
 	}
@@ -133,13 +226,130 @@ func (s *session) proofsValid(proofs []catalogProof) bool {
 				return false
 			}
 		}
-		for path, dp := range proof.diskFiles {
-			if !diskFileUnchanged(path, dp) {
-				return false
+		if proof.bufferRoot != "" {
+			for addr := range s.buffers {
+				u := source.URI(addr)
+				if _, known := proof.buffers[u]; known || proof.bufferExclude[u] {
+					continue
+				}
+				if p, pErr := filePath(addr); pErr == nil && bestRoot(s.roots, addr) == proof.bufferRoot && filepath.Base(p) != ".argo-workflows-ls.yaml" {
+					return false
+				}
 			}
 		}
 	}
 	return true
+}
+
+func (s *session) proofsValid(proofs []catalogProof) bool {
+	if !s.memoryProofsValid(proofs) {
+		return false
+	}
+	if !hasDiskProofs(proofs) {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return diskProofsValid(ctx, proofs)
+}
+
+type preAcceptTraceInfo struct {
+	valid      bool
+	uri        string
+	empty      bool
+	whole      bool
+	overBudget bool
+}
+
+func (s *session) preAcceptTraceBudget(m message) preAcceptTraceInfo {
+	fileBudgetLimit := func(uri string) int {
+		name, _ := filePath(uri)
+		if filepath.Base(name) == ".argo-workflows-ls.yaml" {
+			return 1024 * 1024
+		}
+		return 5 * 1024 * 1024
+	}
+	exceedsBudget := func(uri string, nextSize int) bool {
+		if nextSize > fileBudgetLimit(uri) {
+			return true
+		}
+		openBytes := s.catalog.documents.OpenBytes()
+		curLen := len(s.buffers[uri].snapshot.Text())
+		return nextSize > workspace.MaxSnapshotBytes-(openBytes-curLen)
+	}
+	switch m.Method {
+	case "textDocument/didOpen":
+		var p protocol.DidOpenTextDocumentParams
+		if json.Unmarshal(m.Params, &p) != nil {
+			return preAcceptTraceInfo{}
+		}
+		uri := string(p.TextDocument.URI)
+		return preAcceptTraceInfo{
+			valid:      true,
+			uri:        uri,
+			overBudget: exceedsBudget(uri, len(p.TextDocument.Text)),
+		}
+	case "textDocument/didChange":
+		var p protocol.DidChangeTextDocumentParams
+		if json.Unmarshal(m.Params, &p) != nil {
+			return preAcceptTraceInfo{}
+		}
+		uri := string(p.TextDocument.URI)
+		b, ok := s.buffers[uri]
+		if !ok || p.TextDocument.Version <= b.version {
+			return preAcceptTraceInfo{}
+		}
+		if len(p.ContentChanges) == 0 {
+			return preAcceptTraceInfo{valid: true, uri: uri, empty: true}
+		}
+		snap, avail := b.snapshot, b.unavailable == ""
+		whole := false
+		overBudget := false
+		for n, ch := range p.ContentChanges {
+			var sp source.Span
+			var txt string
+			switch c := ch.(type) {
+			case protocol.TextDocumentContentChangeEvent:
+				if !avail {
+					return preAcceptTraceInfo{valid: true, uri: uri, whole: false, overBudget: false}
+				}
+				start, e1 := snap.Offset(source.Position{Line: c.Range.Start.Line, UTF16Column: c.Range.Start.Character})
+				end, e2 := snap.Offset(source.Position{Line: c.Range.End.Line, UTF16Column: c.Range.End.Character})
+				if e1 != nil || e2 != nil {
+					return preAcceptTraceInfo{}
+				}
+				sp, txt = source.Span{Start: start, End: end}, c.Text
+			case protocol.TextDocumentContentChangeEventWhole:
+				avail = true
+				whole = true
+				sp, txt = source.Span{End: len(snap.Text())}, c.Text
+			default:
+				return preAcceptTraceInfo{}
+			}
+			nextSize := len(snap.Text()) - (sp.End - sp.Start) + len(txt)
+			if exceedsBudget(uri, nextSize) {
+				overBudget = true
+				break
+			}
+			if n+1 < len(p.ContentChanges) {
+				var err error
+				snap, err = snap.Apply(snap.Revision()+1, []source.Change{{Range: sp, Text: txt}})
+				if err != nil {
+					return preAcceptTraceInfo{}
+				}
+			}
+		}
+		if len(p.ContentChanges) == 1 {
+			_, whole = p.ContentChanges[0].(protocol.TextDocumentContentChangeEventWhole)
+		}
+		return preAcceptTraceInfo{
+			valid:      true,
+			uri:        uri,
+			whole:      whole,
+			overBudget: overBudget,
+		}
+	}
+	return preAcceptTraceInfo{}
 }
 
 func Serve(in io.Reader, out, log io.Writer, render ...RenderCommand) int {
@@ -427,21 +637,29 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			if err == nil && st.factInput != nil && ctx.Err() == nil {
 				facts = analysis.CaptureFacts(ctx, *st.factInput)
 			}
+			diskValid := true
+			if ctx.Err() == nil && hasDiskProofs(st.proofs) {
+				diskCtx, diskCancel := context.WithTimeout(ctx, 5*time.Second)
+				diskValid = diskProofsValid(diskCtx, st.proofs)
+				diskCancel()
+			}
 			st.ctx, st.factInput, st.workspaces, st.buffers = nil, nil, nil, nil
 			trace.Done()
 			send(workerResult{
-				output:     bytes.Clone(output.Bytes()),
-				log:        logs.Bytes(),
-				state:      st,
-				facts:      facts,
-				err:        err,
-				canceled:   ctx.Err() != nil,
-				epoch:      st.epoch,
-				background: bg,
-				final:      true,
-				proofs:     st.proofs,
-				lane:       laneID,
-				trace:      trace,
+				output:      bytes.Clone(output.Bytes()),
+				log:         logs.Bytes(),
+				state:       st,
+				facts:       facts,
+				err:         err,
+				canceled:    ctx.Err() != nil,
+				diskChecked: true,
+				diskValid:   diskValid,
+				epoch:       st.epoch,
+				background:  bg,
+				final:       true,
+				proofs:      st.proofs,
+				lane:        laneID,
+				trace:       trace,
 			})
 		}()
 	}
@@ -571,6 +789,10 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				}
 				s.pending = map[string]bool{}
 			}
+			var preTrace preAcceptTraceInfo
+			if opts.traceHook != nil {
+				preTrace = s.preAcceptTraceBudget(m)
+			}
 			epoch, trace := s.epoch, s.tracer.Begin("input", m.Method, m.ID)
 			trace.Start()
 			s.ctx = applog.WithLogger(trace.Context(context.Background()), logger.With("method", m.Method))
@@ -598,51 +820,41 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			if opts.traceHook != nil {
 				switch m.Method {
 				case "textDocument/didOpen":
-					if p, ok := unmarshal[docParams](m.Params); ok {
-						b := s.buffers[p.TextDocument.URI]
+					if preTrace.valid {
+						b := s.buffers[preTrace.uri]
 						emitTrace(schedulerTraceEvent{
 							Op:          "open",
 							Method:      m.Method,
-							URI:         p.TextDocument.URI,
+							URI:         preTrace.uri,
 							Epoch:       s.epoch,
 							Version:     b.version,
 							Unavailable: b.unavailable != "",
-							OverBudget:  b.unavailable != "",
+							OverBudget:  preTrace.overBudget,
 						})
 					}
 				case "textDocument/didChange":
-					if p, ok := unmarshal[struct {
-						TextDocument struct {
-							URI     string `json:"uri"`
-							Version int32  `json:"version"`
-						} `json:"textDocument"`
-						ContentChanges []struct {
-							Range any    `json:"range"`
-							Text  string `json:"text"`
-						} `json:"contentChanges"`
-					}](m.Params); ok {
-						b := s.buffers[p.TextDocument.URI]
-						if len(p.ContentChanges) == 0 {
+					if preTrace.valid {
+						b := s.buffers[preTrace.uri]
+						if preTrace.empty {
 							emitTrace(schedulerTraceEvent{
 								Op:          "emptyChange",
 								Method:      m.Method,
-								URI:         p.TextDocument.URI,
+								URI:         preTrace.uri,
 								Epoch:       s.epoch,
 								Version:     b.version,
 								Unavailable: b.unavailable != "",
 								EmptyChange: true,
 							})
 						} else {
-							whole := len(p.ContentChanges) == 1 && p.ContentChanges[0].Range == nil
 							emitTrace(schedulerTraceEvent{
 								Op:          "change",
 								Method:      m.Method,
-								URI:         p.TextDocument.URI,
+								URI:         preTrace.uri,
 								Epoch:       s.epoch,
 								Version:     b.version,
 								Unavailable: b.unavailable != "",
-								WholeChange: whole,
-								OverBudget:  b.unavailable != "" && whole,
+								WholeChange: preTrace.whole,
+								OverBudget:  preTrace.overBudget,
 							})
 						}
 					}
@@ -668,7 +880,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				_, _ = log.Write(res.log)
 			}
 			if res.background && !res.final {
-				if !s.shutdown && res.epoch == s.epoch && s.proofsValid(res.proofs) {
+				if !s.shutdown && res.epoch == s.epoch && s.memoryProofsValid(res.proofs) && !hasDiskProofs(res.proofs) {
 					if _, err := out.Write(res.output); err != nil {
 						return 2
 					}
@@ -699,7 +911,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 			}
 			sameEp := res.epoch == s.epoch
 			cur := res.epoch == s.epoch && !s.shutdown
-			valid := s.proofsValid(res.proofs)
+			valid := s.memoryProofsValid(res.proofs) && (!hasDiskProofs(res.proofs) || (res.diskChecked && res.diskValid))
 			var editErr error
 			if lane != nil {
 				cur = s.requestCurrent(*lane.active)
@@ -709,7 +921,7 @@ func ServeWithOptions(in io.Reader, out, log io.Writer, opts Options) int {
 				editErr = s.checkEditConfiguration(ctx, res.state.editConfiguration)
 				cancel()
 				cur = s.requestCurrent(*lane.active)
-				valid = editErr == nil && s.proofsValid(res.proofs)
+				valid = editErr == nil && s.memoryProofsValid(res.proofs) && (!hasDiskProofs(res.proofs) || (res.diskChecked && res.diskValid))
 			}
 			outcome := "discarded"
 			var finishKind string

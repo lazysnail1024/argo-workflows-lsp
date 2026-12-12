@@ -228,3 +228,145 @@ func TestDifferentialSemanticsVsRenameDAGVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestDifferentialSemanticsVsRenameSpecLevelExpressions(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "Workflow spec-level hooks, labelsFrom, and retryStrategy expressions",
+			yaml: strings.Join([]string{
+				"apiVersion: argoproj.io/v1alpha1",
+				"kind: Workflow",
+				"metadata:",
+				"  name: spec-expr-diff",
+				"spec:",
+				"  entrypoint: main",
+				"  arguments:",
+				"    parameters:",
+				"      - name: env",
+				"        value: prod",
+				"  workflowMetadata:",
+				"    labelsFrom:",
+				"      validLabel:",
+				`        expression: workflow.parameters.env`,
+				"      missingLabel:",
+				`        expression: workflow.parameters.missing_label`,
+				"      dynLabel:",
+				`        expression: workflow.parameters[k]`,
+				"  retryStrategy:",
+				`    expression: workflow.parameters.env == "prod" && workflow.parameters.missing_retry == "yes"`,
+				"  hooks:",
+				"    exit:",
+				`      expression: workflow.parameters.missing_hook == "true"`,
+				"      template: main",
+				"    dynHook:",
+				`      expression: workflow.parameters[k] == "true"`,
+				"      template: main",
+				"  templates:",
+				"    - name: main",
+				"      container:",
+				"        image: alpine",
+				"",
+			}, "\n"),
+		},
+		{
+			name: "CronWorkflow workflowSpec-level hooks, labelsFrom, and retryStrategy expressions",
+			yaml: strings.Join([]string{
+				"apiVersion: argoproj.io/v1alpha1",
+				"kind: CronWorkflow",
+				"metadata:",
+				"  name: cron-spec-expr-diff",
+				"spec:",
+				`  schedule: "0 * * * *"`,
+				"  workflowSpec:",
+				"    entrypoint: main",
+				"    arguments:",
+				"      parameters:",
+				"        - name: env",
+				"          value: prod",
+				"    workflowMetadata:",
+				"      labelsFrom:",
+				"        validLabel:",
+				`          expression: workflow.parameters.env`,
+				"        missingLabel:",
+				`          expression: workflow.parameters.missing_label`,
+				"    retryStrategy:",
+				`      expression: workflow.parameters.missing_retry == "yes"`,
+				"    hooks:",
+				"      exit:",
+				`        expression: workflow.parameters.missing_hook == "true"`,
+				"        template: main",
+				"      dynHook:",
+				`        expression: workflow.parameters[k] == "true"`,
+				"        template: main",
+				"    templates:",
+				"      - name: main",
+				"        container:",
+				"          image: alpine",
+				"",
+			}, "\n"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, err := source.New("file:///diff/spec-expr.yaml", 1, tc.yaml)
+			if err != nil {
+				t.Fatalf("source.New: %v", err)
+			}
+			res := AnalyzeSchema(ctx, snap, "3.6.0")
+			if !res.Completed {
+				t.Fatalf("AnalyzeSchema incomplete: %+v", res)
+			}
+			b, err := collectLocalBindings(ctx, snap, "3.6.0", 0, true)
+			if err != nil {
+				t.Fatalf("collectLocalBindings: %v", err)
+			}
+
+			// Verify rename.go collected the valid workflow.parameters.env occurrences and blocked on dynamic access.
+			envKey := renameKey{-1, "workflow.parameters", "env"}
+			if len(b.symbols[envKey]) < 2 {
+				t.Fatalf("rename.go expected >=2 occurrences for workflow.parameters.env (decl + spec expr), got %d", len(b.symbols[envKey]))
+			}
+			if !b.blocked[envKey] {
+				t.Fatalf("rename.go expected workflow.parameters.env blocked by dynamic spec-level expression")
+			}
+
+			// Verify semantics.go reported every undeclared spec-level workflow parameter and dynamic access.
+			var scopeMsgs []string
+			dynCount := 0
+			for _, d := range res.Diagnostics {
+				switch d.Code {
+				case "WF_REFERENCE_SCOPE":
+					scopeMsgs = append(scopeMsgs, d.Message)
+				case "WF_DYNAMIC_REFERENCE":
+					dynCount++
+				}
+			}
+			for _, want := range []string{"missing_label", "missing_retry", "missing_hook"} {
+				found := false
+				for _, m := range scopeMsgs {
+					if strings.Contains(m, want) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("semantics.go missed spec-level WF_REFERENCE_SCOPE for %q; got scope=%v dyn=%d", want, scopeMsgs, dynCount)
+				}
+			}
+			for _, m := range scopeMsgs {
+				if strings.Contains(m, ": env") {
+					t.Fatalf("semantics.go false positive WF_REFERENCE_SCOPE for declared workflow.parameters.env: %s", m)
+				}
+			}
+			if dynCount == 0 {
+				t.Fatalf("semantics.go missed spec-level WF_DYNAMIC_REFERENCE (rename.go blocked=%v)", b.blocked[envKey])
+			}
+		})
+	}
+}

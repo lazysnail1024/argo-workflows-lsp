@@ -79,6 +79,7 @@ type (
 		Op              string
 		URI             source.URI
 		Worker          string
+		Text            string
 		Known           int
 		Unknown         int
 		Pending         int
@@ -93,6 +94,8 @@ type (
 	}
 	catalogTraceHook struct {
 		onEvent        func(catalogTraceEvent)
+		onPop          func(job shared.WorkTicket, worker string)
+		workers        int
 		targetID       string
 		symPageSize    int
 		afterSymPage   func(next int)
@@ -148,16 +151,17 @@ type (
 		trace   *worktrace.Span
 	}
 	workerResult struct {
-		output, log                                 []byte
-		state                                       session
-		err                                         error
-		canceled, background, foreign, final, local bool
-		epoch                                       uint64
-		uri                                         string
-		proofs                                      []catalogProof
-		facts                                       *analysis.Facts
-		lane                                        int
-		trace                                       *worktrace.Span
+		output, log                                                 []byte
+		state                                                       session
+		err                                                         error
+		canceled, background, foreign, final, local                 bool
+		diskChecked, diskValid                                      bool
+		epoch                                                       uint64
+		uri                                                         string
+		proofs                                                      []catalogProof
+		facts                                                       *analysis.Facts
+		lane                                                        int
+		trace                                                       *worktrace.Span
 	}
 	pendingAction struct {
 		uri, title, version, fingerprint, scope string
@@ -295,15 +299,24 @@ type (
 		size       int64
 		hash       [32]byte
 	}
+	diskDirProof struct {
+		exists  bool
+		info    fs.FileInfo
+		entries map[string]fs.FileMode
+	}
 	catalogProof struct {
 		root          string
 		epoch         uint64
 		hasQueryEpoch bool
 		queryEpoch    uint64
 		states        map[index.Scope]uint64
+		scopeGens     map[index.Scope]uint64
 		files         map[source.URI]catalogInput
 		buffers       map[source.URI]bufferProof
+		bufferRoot    string
+		bufferExclude map[source.URI]bool
 		diskFiles     map[string]diskFileProof
+		diskDirs      map[string]diskDirProof
 		repaired      bool
 	}
 	catalogSnapshot struct {

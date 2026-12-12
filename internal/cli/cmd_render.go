@@ -275,7 +275,14 @@ func (o *customRenderOutput) readVerified(name string, expected [32]byte, expect
 	if err := o.check(); err != nil {
 		return nil, err
 	}
-	f, err := o.root.Open(name)
+	before, err := o.root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 || before.Size() != int64(expectedLen) {
+		return nil, fmt.Errorf("rendered output file changed or is not regular: %s", name)
+	}
+	f, err := openRootRegular(o.root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +291,7 @@ func (o *customRenderOutput) readVerified(name string, expected [32]byte, expect
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() != int64(expectedLen) {
+	if !info.Mode().IsRegular() || !os.SameFile(before, info) || info.Size() != int64(expectedLen) {
 		return nil, fmt.Errorf("rendered output file changed or is not regular: %s", name)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(expectedLen)+1))
@@ -293,6 +300,10 @@ func (o *customRenderOutput) readVerified(name string, expected [32]byte, expect
 	}
 	if len(data) != expectedLen || sha256.Sum256(data) != expected {
 		return nil, fmt.Errorf("rendered output file content changed before check: %s", name)
+	}
+	after, err := o.root.Lstat(name)
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(info, after) {
+		return nil, fmt.Errorf("rendered output file changed before check: %s", name)
 	}
 	if err := o.check(); err != nil {
 		return nil, err

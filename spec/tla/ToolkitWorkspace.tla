@@ -231,20 +231,20 @@ WQConsumeWake(wq) == [wq EXCEPT !.wake = FALSE]
 (***************************************************************************)
 (* 3. Scan Pass Membership (workspace.Membership)                          *)
 (***************************************************************************)
-MemInit == [pass |-> 0, finishedPass |-> 0, finishedComplete |-> FALSE]
+MemInit == [pass |-> 0, active |-> FALSE, finishedPass |-> 0, finishedComplete |-> FALSE]
 
-MemStart(m) == [pass |-> m.pass + 1, finishedPass |-> 0, finishedComplete |-> FALSE]
+MemStart(m) == [pass |-> m.pass + 1, active |-> TRUE, finishedPass |-> 0, finishedComplete |-> FALSE]
 
 MemObserve(m) == m.pass
 
 MemSeen(m, obs) == m.pass > 0 /\ obs = m.pass
 
 MemFinish(m, scanPass, complete) ==
-    IF scanPass = m.pass /\ scanPass > 0 THEN
-        [m EXCEPT !.finishedPass = scanPass, !.finishedComplete = complete]
+    IF m.active /\ scanPass = m.pass /\ scanPass > 0 THEN
+        [m EXCEPT !.active = FALSE, !.finishedPass = scanPass, !.finishedComplete = complete]
     ELSE m
 
 MemMissing(m, scanPass, obs) ==
-    m.finishedComplete /\ scanPass > 0 /\ scanPass = m.pass /\ m.finishedPass = scanPass /\ obs # scanPass
+    ~m.active /\ m.finishedComplete /\ scanPass > 0 /\ scanPass = m.pass /\ m.finishedPass = scanPass /\ obs # scanPass
 
 =============================================================================
