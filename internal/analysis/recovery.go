@@ -22,6 +22,21 @@ const (
 	cstDuplicate
 )
 
+type cstField struct {
+	node   yamlview.Node
+	status cstMemberStatus
+}
+
+func (f *cstField) record(val yamlview.Node, exact bool) {
+	if !exact || f.status != cstAbsent {
+		f.status = cstDuplicate
+		f.node = yamlview.Node{}
+		return
+	}
+	f.status = cstUnique
+	f.node = val
+}
+
 type cstRecoveredDoc struct {
 	orig     source.Snapshot
 	snap     source.Snapshot
@@ -79,34 +94,63 @@ func recoveryDocumentIndex(docs []yamlview.Document, offset int) int {
 	})
 }
 
+func cstDecodeKey(k yamlview.Node) (string, bool) {
+	if k.Kind() != yamlview.Scalar {
+		return "", false
+	}
+	raw := k.Raw()
+	if isSimplePlainYAMLString(raw) {
+		return raw, !k.Damaged()
+	}
+	if len(raw) > 2 {
+		if raw[0] == '\'' && raw[len(raw)-1] == '\'' && !strings.ContainsAny(raw[1:len(raw)-1], "'\r\n") {
+			return raw[1 : len(raw)-1], !k.Damaged()
+		}
+		if raw[0] == '"' && raw[len(raw)-1] == '"' && !strings.ContainsAny(raw[1:len(raw)-1], "\"\\\r\n") {
+			return raw[1 : len(raw)-1], !k.Damaged()
+		}
+	}
+	name := stringValue(k)
+	if name == "" {
+		return "", false
+	}
+	isExact := !k.Damaged() && (raw == name || (len(raw) > 2 &&
+		((raw[0] == '\'' && raw[len(raw)-1] == '\'') || (raw[0] == '"' && raw[len(raw)-1] == '"')) &&
+		raw[1:len(raw)-1] == name))
+	return name, isExact
+}
+
 func cstMemberState(parent yamlview.Node, key string) (yamlview.Node, cstMemberStatus) {
 	if parent.Kind() != yamlview.Mapping {
 		return yamlview.Node{}, cstAbsent
 	}
-	var found yamlview.Node
-	count := 0
+	var f cstField
 	for i := range parent.MemberCount() {
 		m := parent.MemberAt(i)
 		if m.Key.Kind() != yamlview.Scalar {
 			continue
 		}
-		if name, _, ok := exactName(m.Key); ok && name == key {
-			if m.Key.Damaged() {
+		raw := m.Key.Raw()
+		if isSimplePlainYAMLString(raw) {
+			if raw != key {
+				continue
+			}
+			f.record(m.Value, !m.Key.Damaged())
+			if f.status == cstDuplicate {
 				return yamlview.Node{}, cstDuplicate
 			}
-			count++
-			found = m.Value
-		} else if stringValue(m.Key) == key {
+			continue
+		}
+		name, exact := cstDecodeKey(m.Key)
+		if name != key {
+			continue
+		}
+		f.record(m.Value, exact)
+		if f.status == cstDuplicate {
 			return yamlview.Node{}, cstDuplicate
 		}
 	}
-	if count == 0 {
-		return yamlview.Node{}, cstAbsent
-	}
-	if count > 1 {
-		return yamlview.Node{}, cstDuplicate
-	}
-	return found, cstUnique
+	return f.node, f.status
 }
 
 func cstExactScalar(n yamlview.Node) (string, source.Span, bool) {
@@ -173,24 +217,38 @@ func cstErrorHasMergeKey(raw string) bool {
 	return false
 }
 
-func cstSafeForReadOnly(ctx context.Context, text string, docStart int, root yamlview.Node) bool {
-	visits := 0
+// cstValidateReadOnly verifies in a single zero-allocation CST pass that root
+// is safe for read-only recovery (no aliases, anchors, explicit tags, or merge
+// keys). When flowOrigEnd >= 0, it additionally enforces EOF flow-closer
+// soundness (no damaged/error nodes, no scalar extending past flowOrigEnd) and
+// returns the exact count of flow collections closed across flowOrigEnd.
+func cstValidateReadOnly(ctx context.Context, text string, docStart int, root yamlview.Node, flowOrigEnd int) (int, bool) {
+	visits, flows := 0, 0
 	var walk func(yamlview.Node, int, int) bool
 	walk = func(n yamlview.Node, gapStart, depth int) bool {
 		visits++
 		if ctx.Err() != nil || visits > 100000 || depth > 256 || n.Kind() == yamlview.Alias {
 			return false
 		}
+		if flowOrigEnd >= 0 && (n.Damaged() || n.Kind() == yamlview.Error || (n.Kind() == yamlview.Scalar && n.Span().End > flowOrigEnd)) {
+			return false
+		}
 		if n.Kind() == yamlview.Empty {
 			return true
 		}
-		if cstTriviaHasTagOrAnchor(text, gapStart, n.Span().Start) {
+		sp := n.Span()
+		if cstTriviaHasTagOrAnchor(text, gapStart, sp.Start) {
 			return false
 		}
 		if n.Kind() == yamlview.Error {
 			return !cstErrorHasMergeKey(n.Raw())
 		}
-		prev := n.Span().Start
+		if flowOrigEnd >= 0 && sp.End > flowOrigEnd && sp.Start < flowOrigEnd {
+			if raw := n.Raw(); len(raw) > 0 && (raw[0] == '[' || raw[0] == '{') {
+				flows++
+			}
+		}
+		prev := sp.Start
 		for i := range n.MemberCount() {
 			m := n.MemberAt(i)
 			if m.Key.Kind() == yamlview.Scalar && (m.Key.Raw() == "<<" || (strings.ContainsAny(m.Key.Raw(), "<\\") && stringValue(m.Key) == "<<")) {
@@ -223,15 +281,276 @@ func cstSafeForReadOnly(ctx context.Context, text string, docStart int, root yam
 				prev = max(prev, el.Span().End)
 			}
 		}
-		if n.Damaged() && prev < n.Span().End {
-			end := min(n.Span().End, len(text))
+		if n.Damaged() && prev < sp.End {
+			end := min(sp.End, len(text))
 			if cstTriviaHasTagOrAnchor(text, prev, end) || cstErrorHasMergeKey(text[prev:end]) {
 				return false
 			}
 		}
 		return true
 	}
-	return walk(root, docStart, 0)
+	if !walk(root, docStart, 0) {
+		return 0, false
+	}
+	return flows, true
+}
+
+func parseBlockScalarHeader(s string, start int) (int, bool) {
+	indent := 0
+	chomp := false
+	i := start
+	for i < len(s) && s[i] != '\n' && s[i] != '\r' {
+		c := s[i]
+		if (c == '+' || c == '-') && !chomp {
+			chomp = true
+			i++
+			continue
+		}
+		if c >= '1' && c <= '9' && indent == 0 {
+			indent = int(c - '0')
+			i++
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			if i == len(s) || s[i] == '\n' || s[i] == '\r' || s[i] == '#' {
+				return indent, true
+			}
+			return 0, false
+		}
+		return 0, false
+	}
+	return indent, true
+}
+
+// eofUnclosedFlowSuffix scans docText in a single zero-allocation pass to
+// determine the exact unclosed YAML flow closing suffix at EOF (depth 1..2).
+// Mid-file closed flow nesting up to depth 256 is permitted. It returns ("", true)
+// when no unclosed flow delimiters exist at EOF, and ("", false) when the
+// document ends in an unclosed quote, mismatched closer, or EOF flow depth > 2.
+func eofUnclosedFlowSuffix(docText string) (string, bool) {
+	var stack [256]byte
+	depth := 0
+	var quote byte
+	inBlockScalar := false
+	blockHeaderIndent := 0
+	blockMinIndent := -1
+	atLineStart := true
+	lineIndent := 0
+	col := 0
+	keyIndent := 0
+	hasKeyOnLine := false
+	expectNode := true
+	justClosed := false
+	isSepAfter := func(idx int) bool {
+		if idx+1 >= len(docText) {
+			return true
+		}
+		next := docText[idx+1]
+		return next == ' ' || next == '\t' || next == '\n' || next == '\r'
+	}
+
+	for i := 0; i < len(docText); i++ {
+		c := docText[i]
+		if quote != 0 {
+			if c == '\n' {
+				col = 0
+			} else {
+				col++
+			}
+			if quote == '"' {
+				if c == '\\' && i+1 < len(docText) {
+					i++
+					if docText[i] == '\n' {
+						col = 0
+					} else {
+						col++
+					}
+					continue
+				}
+			} else if c == '\'' && i+1 < len(docText) && docText[i+1] == '\'' {
+				i++
+				col++
+				continue
+			}
+			if c == quote {
+				quote = 0
+				expectNode = false
+				justClosed = true
+			}
+			continue
+		}
+		if atLineStart {
+			if c == ' ' {
+				lineIndent++
+				col++
+				continue
+			}
+			if c == '\r' || c == '\n' {
+				lineIndent, col = 0, 0
+				continue
+			}
+			atLineStart = false
+			if inBlockScalar {
+				if blockMinIndent < 0 {
+					if lineIndent > blockHeaderIndent {
+						blockMinIndent = lineIndent
+					} else {
+						inBlockScalar = false
+					}
+				} else if lineIndent < blockMinIndent {
+					inBlockScalar = false
+				}
+				if inBlockScalar {
+					for i < len(docText) && docText[i] != '\n' {
+						i++
+					}
+					atLineStart, lineIndent, col = true, 0, 0
+					hasKeyOnLine, keyIndent = false, 0
+					expectNode, justClosed = true, false
+					continue
+				}
+			}
+			if depth == 0 {
+				keyIndent = lineIndent
+				hasKeyOnLine = false
+				expectNode = true
+				justClosed = false
+			}
+		}
+		if c == '\n' {
+			atLineStart, lineIndent, col = true, 0, 0
+			if depth == 0 {
+				hasKeyOnLine, keyIndent = false, 0
+				expectNode, justClosed = true, false
+			}
+			continue
+		}
+		if c == '#' && (i == 0 || docText[i-1] == ' ' || docText[i-1] == '\t' || docText[i-1] == '\n' || docText[i-1] == '\r') {
+			for i < len(docText) && docText[i] != '\n' {
+				i++
+			}
+			atLineStart, lineIndent, col = true, 0, 0
+			if depth == 0 {
+				hasKeyOnLine, keyIndent = false, 0
+				expectNode, justClosed = true, false
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' {
+			if c != '\r' {
+				col++
+			}
+			continue
+		}
+		if c == ':' {
+			col++
+			flowSep := depth > 0 && i+1 < len(docText) && (docText[i+1] == ',' || docText[i+1] == ']' || docText[i+1] == '}')
+			if isSepAfter(i) || flowSep || justClosed {
+				expectNode = true
+				justClosed = false
+				if depth == 0 {
+					hasKeyOnLine = true
+				}
+			} else {
+				expectNode = false
+				justClosed = false
+			}
+			continue
+		}
+		if depth == 0 && (c == '-' || c == '?') && expectNode && isSepAfter(i) {
+			col++
+			justClosed = false
+			continue
+		}
+		if depth > 0 && c == ',' {
+			col++
+			expectNode = true
+			justClosed = false
+			continue
+		}
+		if depth == 0 && (c == '|' || c == '>') && expectNode {
+			if explicitIndent, ok := parseBlockScalarHeader(docText, i+1); ok {
+				inBlockScalar = true
+				if hasKeyOnLine {
+					blockHeaderIndent = keyIndent
+				} else {
+					blockHeaderIndent = lineIndent
+				}
+				if explicitIndent > 0 {
+					blockMinIndent = blockHeaderIndent + explicitIndent
+				} else {
+					blockMinIndent = -1
+				}
+				for i < len(docText) && docText[i] != '\n' {
+					i++
+				}
+				atLineStart, lineIndent, col = true, 0, 0
+				hasKeyOnLine, keyIndent = false, 0
+				expectNode, justClosed = true, false
+				continue
+			}
+		}
+		if (c == '\'' || c == '"') && expectNode {
+			if depth == 0 && !hasKeyOnLine {
+				keyIndent = col
+			}
+			col++
+			quote = c
+			justClosed = false
+			continue
+		}
+		if c == '[' || c == '{' {
+			if depth > 0 || expectNode {
+				if depth >= len(stack) {
+					return "", false
+				}
+				if depth == 0 && !hasKeyOnLine {
+					keyIndent = col
+				}
+				if c == '[' {
+					stack[depth] = ']'
+				} else {
+					stack[depth] = '}'
+				}
+				depth++
+				col++
+				expectNode = true
+				justClosed = false
+				continue
+			}
+		}
+		if c == ']' || c == '}' {
+			if depth > 0 {
+				if stack[depth-1] != c {
+					return "", false
+				}
+				depth--
+				col++
+				expectNode = false
+				justClosed = true
+				continue
+			}
+		}
+		if depth == 0 && !hasKeyOnLine && expectNode {
+			keyIndent = col
+		}
+		col++
+		expectNode = false
+		justClosed = false
+	}
+	if quote != 0 || depth > 2 {
+		return "", false
+	}
+	if depth == 0 {
+		return "", true
+	}
+	if depth == 1 {
+		return string(stack[0]), true
+	}
+	return string([]byte{stack[1], stack[0]}), true
 }
 
 func (r cstRecoveredDoc) safeSpan(sp source.Span) bool {
@@ -265,7 +584,7 @@ func (r cstRecoveredDoc) nodeHit(n yamlview.Node, offset int) bool {
 func recoverDocForReadOnly(ctx context.Context, original source.Snapshot, prior yamlview.Document, isLast bool) (cstRecoveredDoc, bool) {
 	text := original.Text()
 	if prior.Root().Kind() == yamlview.Mapping {
-		if !cstSafeForReadOnly(ctx, text, prior.Span().Start, prior.Root()) {
+		if _, safe := cstValidateReadOnly(ctx, text, prior.Span().Start, prior.Root(), -1); !safe {
 			return cstRecoveredDoc{}, false
 		}
 		return cstRecoveredDoc{
@@ -276,48 +595,50 @@ func recoverDocForReadOnly(ctx context.Context, original source.Snapshot, prior 
 			origEnd:  len(text),
 		}, true
 	}
-	if prior.Complete() || prior.Root().Kind() != yamlview.Error || !isLast {
+	if prior.Complete() || prior.Root().Kind() != yamlview.Error || !isLast || ctx.Err() != nil {
 		return cstRecoveredDoc{}, false
 	}
-	padding, bounded := "", true
-	if last := text[strings.LastIndexByte(text, '\n')+1:]; strings.Trim(last, " ") == "" {
-		content := strings.TrimRight(text, " \r\n")
-		line := content[strings.LastIndexByte(content, '\n')+1:]
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		bounded, padding = indent <= 256, strings.Repeat(" ", max(0, min(indent, 256)-len(last)))
+	suffix, flowOK := eofUnclosedFlowSuffix(text[prior.Span().Start:])
+	if !flowOK {
+		return cstRecoveredDoc{}, false
 	}
-	if bounded && len(text) <= 5*1024*1024-len(padding)-2 {
-		for _, suffix := range []string{"]", "}", "]]", "]}", "}]", "}}"} {
-			if ctx.Err() != nil {
-				return cstRecoveredDoc{}, false
-			}
-			cand, err := source.New(original.URI(), original.Revision(), text+padding+suffix)
-			if err != nil {
-				return cstRecoveredDoc{}, false
-			}
-			worktrace.Parse(ctx, worktrace.ParseRecoveryCalls, len(cand.Text()))
-			view, err := yamlview.Parse(ctx, cand)
-			if err != nil {
-				continue
-			}
-			doc, found := recoveryDocument(view, prior.Span().Start)
-			visits := 0
-			if !found || !doc.Complete() || doc.Span().Start != prior.Span().Start || doc.Root().Kind() != yamlview.Mapping {
-				continue
-			}
-			flows, safe := recoverySyntax(ctx, doc.Root(), len(text), 0, &visits)
-			if safe && flows == len(suffix) && cstSafeForReadOnly(ctx, cand.Text(), prior.Span().Start, doc.Root()) {
-				return cstRecoveredDoc{
-					orig:     original,
-					snap:     cand,
-					doc:      doc,
-					docStart: prior.Span().Start,
-					origEnd:  len(text),
-				}, true
-			}
+	if suffix != "" {
+		padding, bounded := "", true
+		if last := text[strings.LastIndexByte(text, '\n')+1:]; strings.Trim(last, " ") == "" {
+			content := strings.TrimRight(text, " \r\n")
+			line := content[strings.LastIndexByte(content, '\n')+1:]
+			indent := len(line) - len(strings.TrimLeft(line, " "))
+			bounded, padding = indent <= 256, strings.Repeat(" ", max(0, min(indent, 256)-len(last)))
 		}
+		if !bounded || len(text) > 5*1024*1024-len(padding)-len(suffix) {
+			return cstRecoveredDoc{}, false
+		}
+		cand, err := source.New(original.URI(), original.Revision(), text+padding+suffix)
+		if err != nil {
+			return cstRecoveredDoc{}, false
+		}
+		worktrace.Parse(ctx, worktrace.ParseRecoveryCalls, len(cand.Text()))
+		view, err := yamlview.Parse(ctx, cand)
+		if err != nil {
+			return cstRecoveredDoc{}, false
+		}
+		doc, found := recoveryDocument(view, prior.Span().Start)
+		if !found || !doc.Complete() || doc.Span().Start != prior.Span().Start || doc.Root().Kind() != yamlview.Mapping {
+			return cstRecoveredDoc{}, false
+		}
+		flows, safe := cstValidateReadOnly(ctx, cand.Text(), prior.Span().Start, doc.Root(), len(text))
+		if safe && flows == len(suffix) {
+			return cstRecoveredDoc{
+				orig:     original,
+				snap:     cand,
+				doc:      doc,
+				docStart: prior.Span().Start,
+				origEnd:  len(text),
+			}, true
+		}
+		return cstRecoveredDoc{}, false
 	}
-	// Trailing bare mapping key at EOF (e.g. user started typing a field name without ":").
+	// No unclosed flow brackets: try trailing bare mapping key at EOF directly (at most 1 parse).
 	content := strings.TrimRight(text, " \r\n")
 	trimEnd := len(content)
 	lineStart := strings.LastIndexByte(content, '\n') + 1
@@ -334,14 +655,16 @@ func recoverDocForReadOnly(ctx context.Context, original source.Snapshot, prior 
 			return cstRecoveredDoc{}, false
 		}
 		doc, found := recoveryDocument(view, prior.Span().Start)
-		if found && doc.Complete() && doc.Span().Start == prior.Span().Start && doc.Root().Kind() == yamlview.Mapping && cstSafeForReadOnly(ctx, cand.Text(), prior.Span().Start, doc.Root()) {
-			return cstRecoveredDoc{
-				orig:     original,
-				snap:     cand,
-				doc:      doc,
-				docStart: prior.Span().Start,
-				origEnd:  trimEnd - len(trimmed),
-			}, true
+		if found && doc.Complete() && doc.Span().Start == prior.Span().Start && doc.Root().Kind() == yamlview.Mapping {
+			if _, safe := cstValidateReadOnly(ctx, cand.Text(), prior.Span().Start, doc.Root(), -1); safe {
+				return cstRecoveredDoc{
+					orig:     original,
+					snap:     cand,
+					doc:      doc,
+					docStart: prior.Span().Start,
+					origEnd:  trimEnd - len(trimmed),
+				}, true
+			}
 		}
 	}
 	return cstRecoveredDoc{}, false
@@ -352,39 +675,49 @@ func parseCSTResource(rec cstRecoveredDoc, version string) (cstResource, bool) {
 	if root.Kind() != yamlview.Mapping {
 		return cstResource{}, false
 	}
-	apiNode, apiSt := cstMemberState(root, "apiVersion")
-	kindNode, kindSt := cstMemberState(root, "kind")
-	if apiSt != cstUnique || kindSt != cstUnique {
+	var apiF, kindF, metaF, specF cstField
+	for i := range root.MemberCount() {
+		m := root.MemberAt(i)
+		name, exact := cstDecodeKey(m.Key)
+		switch name {
+		case "apiVersion":
+			apiF.record(m.Value, exact)
+		case "kind":
+			kindF.record(m.Value, exact)
+		case "metadata":
+			metaF.record(m.Value, exact)
+		case "spec":
+			specF.record(m.Value, exact)
+		}
+	}
+	if apiF.status != cstUnique || kindF.status != cstUnique || specF.status != cstUnique || specF.node.Kind() != yamlview.Mapping {
 		return cstResource{}, false
 	}
-	api, _, apiOK := rec.exactScalar(apiNode)
-	kind, _, kindOK := rec.exactScalar(kindNode)
+	api, _, apiOK := rec.exactScalar(apiF.node)
+	kind, _, kindOK := rec.exactScalar(kindF.node)
 	if !apiOK || !kindOK || !owned(api, kind) || schemaOnly(kind) {
 		return cstResource{}, false
 	}
 	if _, sErr := compat.SchemaFile(version, api, kind); sErr != nil {
 		return cstResource{}, false
 	}
-	spec, specSt := cstMemberState(root, "spec")
-	if specSt != cstUnique || spec.Kind() != yamlview.Mapping {
-		return cstResource{}, false
-	}
+	spec := specF.node
 	if kind == "CronWorkflow" {
+		var specSt cstMemberStatus
 		spec, specSt = cstMemberState(spec, "workflowSpec")
 		if specSt != cstUnique || spec.Kind() != yamlview.Mapping {
 			return cstResource{}, false
 		}
 	}
 	ns, nsKnown := "", false
-	meta, metaSt := cstMemberState(root, "metadata")
-	switch metaSt {
+	switch metaF.status {
 	case cstAbsent:
 		// Only trust absent metadata when the document is complete; in a damaged
 		// root mapping, yamlview drops ERROR children (which could be a damaged metadata block).
 		nsKnown = rec.doc.Complete()
 	case cstUnique:
-		if meta.Kind() == yamlview.Mapping && !meta.Damaged() {
-			nsNode, nsSt := cstMemberState(meta, "namespace")
+		if metaF.node.Kind() == yamlview.Mapping && !metaF.node.Damaged() {
+			nsNode, nsSt := cstMemberState(metaF.node, "namespace")
 			switch nsSt {
 			case cstAbsent:
 				nsKnown = true
@@ -444,8 +777,19 @@ func damagedDocumentSymbols(ctx context.Context, snapshot source.Snapshot, view 
 		if !ok {
 			continue
 		}
-		if args, st := cstMemberState(res.spec, "arguments"); st == cstUnique && args.Kind() == yamlview.Mapping {
-			if params, pst := cstMemberState(args, "parameters"); pst == cstUnique && params.Kind() == yamlview.Sequence {
+		var argsF, tmplsF cstField
+		for i := range res.spec.MemberCount() {
+			m := res.spec.MemberAt(i)
+			k, exact := cstDecodeKey(m.Key)
+			switch k {
+			case "arguments":
+				argsF.record(m.Value, exact)
+			case "templates":
+				tmplsF.record(m.Value, exact)
+			}
+		}
+		if argsF.status == cstUnique && argsF.node.Kind() == yamlview.Mapping {
+			if params, pst := cstMemberState(argsF.node, "parameters"); pst == cstUnique && params.Kind() == yamlview.Sequence {
 				for i := range params.ElementCount() {
 					p := params.ElementAt(i)
 					if n, nst := cstMemberState(p, "name"); nst == cstUnique {
@@ -456,10 +800,10 @@ func damagedDocumentSymbols(ctx context.Context, snapshot source.Snapshot, view 
 				}
 			}
 		}
-		tmpls, tst := cstMemberState(res.spec, "templates")
-		if tst != cstUnique || tmpls.Kind() != yamlview.Sequence {
+		if tmplsF.status != cstUnique || tmplsF.node.Kind() != yamlview.Sequence {
 			continue
 		}
+		tmpls := tmplsF.node
 		for i := range tmpls.ElementCount() {
 			if ctx.Err() != nil {
 				return result
@@ -468,36 +812,70 @@ func damagedDocumentSymbols(ctx context.Context, snapshot source.Snapshot, view 
 			if t.Kind() != yamlview.Mapping {
 				continue
 			}
+			var nameF, inputsF, outputsF, dagF, stepsF cstField
+			for j := range t.MemberCount() {
+				m := t.MemberAt(j)
+				k, exact := cstDecodeKey(m.Key)
+				switch k {
+				case "name":
+					nameF.record(m.Value, exact)
+				case "inputs":
+					inputsF.record(m.Value, exact)
+				case "outputs":
+					outputsF.record(m.Value, exact)
+				case "dag":
+					dagF.record(m.Value, exact)
+				case "steps":
+					stepsF.record(m.Value, exact)
+				}
+			}
 			ownerName := ""
-			if n, nst := cstMemberState(t, "name"); nst == cstUnique {
-				if v, _, ok := rec.exactScalar(n); ok {
+			if nameF.status == cstUnique {
+				if v, _, ok := rec.exactScalar(nameF.node); ok {
 					ownerName = v
 				}
-				if !addDecl(rec, "", "template", n) {
+				if !addDecl(rec, "", "template", nameF.node) {
 					return result
 				}
 			}
-			for _, p := range ioKinds {
-				sec, sst := cstMemberState(t, p[0])
-				if sst != cstUnique || sec.Kind() != yamlview.Mapping {
+			for _, sec := range [2]struct {
+				prefix string
+				field  cstField
+			}{{"inputs", inputsF}, {"outputs", outputsF}} {
+				if sec.field.status != cstUnique || sec.field.node.Kind() != yamlview.Mapping {
 					continue
 				}
-				items, ist := cstMemberState(sec, p[1])
-				if ist != cstUnique || items.Kind() != yamlview.Sequence {
-					continue
+				var paramsF, artsF cstField
+				for j := range sec.field.node.MemberCount() {
+					m := sec.field.node.MemberAt(j)
+					k, exact := cstDecodeKey(m.Key)
+					switch k {
+					case "parameters":
+						paramsF.record(m.Value, exact)
+					case "artifacts":
+						artsF.record(m.Value, exact)
+					}
 				}
-				dk := p[0] + "." + p[1]
-				for j := range items.ElementCount() {
-					item := items.ElementAt(j)
-					if n, nst := cstMemberState(item, "name"); nst == cstUnique {
-						if !addDecl(rec, ownerName, dk, n) {
-							return result
+				for _, sub := range [2]struct {
+					suffix string
+					field  cstField
+				}{{"parameters", paramsF}, {"artifacts", artsF}} {
+					if sub.field.status != cstUnique || sub.field.node.Kind() != yamlview.Sequence {
+						continue
+					}
+					dk := sec.prefix + "." + sub.suffix
+					for j := range sub.field.node.ElementCount() {
+						item := sub.field.node.ElementAt(j)
+						if n, nst := cstMemberState(item, "name"); nst == cstUnique {
+							if !addDecl(rec, ownerName, dk, n) {
+								return result
+							}
 						}
 					}
 				}
 			}
-			if dag, dst := cstMemberState(t, "dag"); dst == cstUnique && dag.Kind() == yamlview.Mapping {
-				if tasks, tkst := cstMemberState(dag, "tasks"); tkst == cstUnique && tasks.Kind() == yamlview.Sequence {
+			if dagF.status == cstUnique && dagF.node.Kind() == yamlview.Mapping {
+				if tasks, tkst := cstMemberState(dagF.node, "tasks"); tkst == cstUnique && tasks.Kind() == yamlview.Sequence {
 					for j := range tasks.ElementCount() {
 						task := tasks.ElementAt(j)
 						if n, nst := cstMemberState(task, "name"); nst == cstUnique {
@@ -508,9 +886,9 @@ func damagedDocumentSymbols(ctx context.Context, snapshot source.Snapshot, view 
 					}
 				}
 			}
-			if steps, sst := cstMemberState(t, "steps"); sst == cstUnique && steps.Kind() == yamlview.Sequence {
-				for j := range steps.ElementCount() {
-					group := steps.ElementAt(j)
+			if stepsF.status == cstUnique && stepsF.node.Kind() == yamlview.Sequence {
+				for j := range stepsF.node.ElementCount() {
+					group := stepsF.node.ElementAt(j)
 					if group.Kind() != yamlview.Sequence {
 						continue
 					}
@@ -530,10 +908,10 @@ func damagedDocumentSymbols(ctx context.Context, snapshot source.Snapshot, view 
 }
 
 // RecoverDefinition performs a single read-only CST recovery pass for
-// textDocument/definition when the file contains syntax damage. It returns
-// local definitions (when wantLocal is true and the cursor doc is incomplete)
-// or an ExternalRecoveryQuery for cross-file lookup against the workspace index.
-func RecoverDefinition(ctx context.Context, snapshot source.Snapshot, defaultNamespace, targetID, version string, pos source.Position, wantLocal, allowCompleteExternal bool) ([]Location, *ExternalRecoveryQuery, error) {
+// textDocument/definition when the file contains syntax damage. defaultNS is
+// invoked lazily only when an external non-clusterScope reference omits
+// metadata.namespace, avoiding workspace header I/O on local jumps.
+func RecoverDefinition(ctx context.Context, snapshot source.Snapshot, defaultNS func() (string, error), targetID, version string, pos source.Position, wantLocal, allowCompleteExternal bool) ([]Location, *ExternalRecoveryQuery, error) {
 	offset, oErr := snapshot.Offset(pos)
 	if oErr != nil {
 		return []Location{}, nil, nil
@@ -571,14 +949,17 @@ func RecoverDefinition(ctx context.Context, snapshot source.Snapshot, defaultNam
 			return locs, nil, ctx.Err()
 		}
 	}
-	query := cstExternalQuery(ctx, res, defaultNamespace, targetID, version, offset)
+	query, qErr := cstExternalQuery(ctx, res, defaultNS, targetID, version, offset)
+	if qErr != nil {
+		return []Location{}, nil, qErr
+	}
 	return []Location{}, query, ctx.Err()
 }
 
 // RecoverLocalDefinitions resolves read-only Go to Definition targets directly
 // from intact CST subtrees when the containing YAML document is incomplete.
 func RecoverLocalDefinitions(ctx context.Context, snapshot source.Snapshot, version string, pos source.Position) ([]Location, error) {
-	locs, _, err := RecoverDefinition(ctx, snapshot, "", "", version, pos, true, false)
+	locs, _, err := RecoverDefinition(ctx, snapshot, nil, "", version, pos, true, false)
 	return locs, err
 }
 
@@ -586,7 +967,11 @@ func RecoverLocalDefinitions(ctx context.Context, snapshot source.Snapshot, vers
 // the CST at pos so Go to Definition can still look up indexed target resources
 // while the caller file contains syntax damage elsewhere.
 func RecoverExternalQuery(ctx context.Context, snapshot source.Snapshot, defaultNamespace, targetID, version string, pos source.Position, allowComplete bool) (*ExternalRecoveryQuery, error) {
-	_, q, err := RecoverDefinition(ctx, snapshot, defaultNamespace, targetID, version, pos, false, allowComplete)
+	var resolveNS func() (string, error)
+	if defaultNamespace != "" {
+		resolveNS = func() (string, error) { return defaultNamespace, nil }
+	}
+	_, q, err := RecoverDefinition(ctx, snapshot, resolveNS, targetID, version, pos, false, allowComplete)
 	return q, err
 }
 
@@ -888,7 +1273,7 @@ func cstLocalDefinitions(ctx context.Context, snapshot source.Snapshot, res cstR
 	return result
 }
 
-func cstExternalQuery(ctx context.Context, res cstResource, defaultNamespace, targetID, version string, offset int) *ExternalRecoveryQuery {
+func cstExternalQuery(ctx context.Context, res cstResource, defaultNS func() (string, error), targetID, version string, offset int) (*ExternalRecoveryQuery, error) {
 	rec := res.rec
 	argAtCursor := func(callNode yamlview.Node) (string, string, bool) {
 		args, ast := cstMemberState(callNode, "arguments")
@@ -914,29 +1299,84 @@ func cstExternalQuery(ctx context.Context, res cstResource, defaultNamespace, ta
 		}
 		return "", "", false
 	}
-	buildQuery := func(refNode, callNode yamlview.Node, whole bool) *ExternalRecoveryQuery {
+	buildQuery := func(refNode, callNode yamlview.Node, whole bool) (*ExternalRecoveryQuery, error) {
 		if refNode.Kind() != yamlview.Mapping || refNode.Damaged() {
-			return nil
+			return nil, nil
 		}
 		nameNode, nst := cstMemberState(refNode, "name")
 		if nst != cstUnique {
-			return nil
+			return nil, nil
 		}
 		refName, _, nameOK := rec.exactScalar(nameNode)
 		if !nameOK || strings.Contains(refName, "{{") {
-			return nil
+			return nil, nil
+		}
+		// Match cursor position BEFORE resolving namespace/header so non-matching
+		// references never trigger workspace header I/O.
+		var sel, tmplName, epName, exName, argKind, argName string
+		var hasCallerEP, hasCallerEX, extExit bool
+		if rec.nodeHit(nameNode, offset) {
+			sel = "resource"
+		} else if !whole {
+			tmplNode, tst := cstMemberState(refNode, "template")
+			if tst != cstUnique {
+				return nil, nil
+			}
+			v, _, tmplOK := rec.exactScalar(tmplNode)
+			if !tmplOK || strings.Contains(v, "{{") {
+				return nil, nil
+			}
+			tmplName = v
+			if rec.nodeHit(tmplNode, offset) {
+				sel = "template"
+			} else if ak, an, hit := argAtCursor(callNode); hit {
+				sel, argKind, argName = "argument", ak, an
+			} else {
+				return nil, nil
+			}
+		} else {
+			extExit = wfFeat(version, externalExit)
+			epNode, epSt := cstMemberState(callNode, "entrypoint")
+			if epSt == cstUnique {
+				if v, _, ok := rec.exactScalar(epNode); ok && !strings.Contains(v, "{{") {
+					epName = v
+					if rec.nodeHit(epNode, offset) {
+						sel, tmplName = "template", epName
+					}
+				}
+			}
+			if sel == "" {
+				exNode, exSt := cstMemberState(callNode, "onExit")
+				if extExit && exSt == cstUnique {
+					if v, _, ok := rec.exactScalar(exNode); ok && !strings.Contains(v, "{{") {
+						exName = v
+						if rec.nodeHit(exNode, offset) {
+							sel, tmplName = "template", exName
+						}
+					}
+				}
+				if sel == "" {
+					ak, an, hit := argAtCursor(callNode)
+					if !hit {
+						return nil, nil
+					}
+					sel, tmplName, argKind, argName = "argument", epName, ak, an
+					hasCallerEP = epSt != cstAbsent || callNode.Damaged()
+					hasCallerEX = exSt != cstAbsent || callNode.Damaged()
+				}
+			}
 		}
 		cluster := false
 		if clNode, cst := cstMemberState(refNode, "clusterScope"); cst == cstDuplicate {
-			return nil
+			return nil, nil
 		} else if cst == cstUnique {
 			if clNode.Kind() != yamlview.Scalar || clNode.Damaged() || !rec.safeSpan(clNode.Span()) {
-				return nil
+				return nil, nil
 			}
 			v, err := decode(clNode.Raw())
 			b, isBool := v.(bool)
 			if err != nil || !isBool {
-				return nil
+				return nil, nil
 			}
 			cluster = b
 		}
@@ -945,88 +1385,41 @@ func cstExternalQuery(ctx context.Context, res cstResource, defaultNamespace, ta
 			targetKind = "ClusterWorkflowTemplate"
 		} else {
 			if !res.nsKnown {
-				return nil
+				return nil, nil
 			}
-			targetNS = cmp.Or(res.namespace, defaultNamespace)
+			targetNS = res.namespace
+			if targetNS == "" && defaultNS != nil {
+				ns, err := defaultNS()
+				if err != nil {
+					return nil, err
+				}
+				targetNS = ns
+			}
 			if targetNS == "" {
-				return nil
+				return nil, nil
 			}
 		}
-		base := ExternalRecoveryQuery{
-			Key:       resourceIndexKey(targetKind, targetNS, refName),
-			TargetID:  targetID,
-			Kind:      targetKind,
-			Namespace: targetNS,
-			Name:      refName,
-			Whole:     whole,
-		}
-		if rec.nodeHit(nameNode, offset) {
-			base.Select = "resource"
-			return &base
-		}
-		if !whole {
-			tmplNode, tst := cstMemberState(refNode, "template")
-			if tst != cstUnique {
-				return nil
-			}
-			tmplName, _, tmplOK := rec.exactScalar(tmplNode)
-			if !tmplOK || strings.Contains(tmplName, "{{") {
-				return nil
-			}
-			base.Template = tmplName
-			if rec.nodeHit(tmplNode, offset) {
-				base.Select = "template"
-				return &base
-			}
-			if argKind, argName, hit := argAtCursor(callNode); hit {
-				base.Select = "argument"
-				base.ArgKind = argKind
-				base.ArgName = argName
-				return &base
-			}
-			return nil
-		}
-		extExit := wfFeat(version, externalExit)
-		epName, exName := "", ""
-		epNode, epSt := cstMemberState(callNode, "entrypoint")
-		if epSt == cstUnique {
-			if v, _, ok := rec.exactScalar(epNode); ok && !strings.Contains(v, "{{") {
-				epName = v
-				if rec.nodeHit(epNode, offset) {
-					base.Select = "template"
-					base.Template = epName
-					return &base
-				}
-			}
-		}
-		exNode, exSt := cstMemberState(callNode, "onExit")
-		if extExit && exSt == cstUnique {
-			if v, _, ok := rec.exactScalar(exNode); ok && !strings.Contains(v, "{{") {
-				exName = v
-				if rec.nodeHit(exNode, offset) {
-					base.Select = "template"
-					base.Template = exName
-					return &base
-				}
-			}
-		}
-		if argKind, argName, hit := argAtCursor(callNode); hit {
-			base.Select = "argument"
-			base.Template = epName
-			base.HasCallerEntrypoint = epSt != cstAbsent || callNode.Damaged()
-			base.ExitTemplate = exName
-			base.HasCallerExit = exSt != cstAbsent || callNode.Damaged()
-			base.ExternalExit = extExit
-			base.ArgKind = argKind
-			base.ArgName = argName
-			return &base
-		}
-		return nil
+		return &ExternalRecoveryQuery{
+			Key:                 resourceIndexKey(targetKind, targetNS, refName),
+			TargetID:            targetID,
+			Kind:                targetKind,
+			Namespace:           targetNS,
+			Name:                refName,
+			Template:            tmplName,
+			HasCallerEntrypoint: hasCallerEP,
+			ExitTemplate:        exName,
+			HasCallerExit:       hasCallerEX,
+			ExternalExit:        extExit,
+			Select:              sel,
+			ArgKind:             argKind,
+			ArgName:             argName,
+			Whole:               whole,
+		}, nil
 	}
-	checkHooks := func(holder yamlview.Node) *ExternalRecoveryQuery {
+	checkHooks := func(holder yamlview.Node) (*ExternalRecoveryQuery, error) {
 		hooks, hst := cstMemberState(holder, "hooks")
 		if hst != cstUnique || hooks.Kind() != yamlview.Mapping {
-			return nil
+			return nil, nil
 		}
 		for i := range hooks.MemberCount() {
 			h := hooks.MemberAt(i).Value
@@ -1034,35 +1427,35 @@ func cstExternalQuery(ctx context.Context, res cstResource, defaultNamespace, ta
 				continue
 			}
 			if ref, rst := cstMemberState(h, "templateRef"); rst == cstUnique {
-				if q := buildQuery(ref, h, false); q != nil {
-					return q
+				if q, err := buildQuery(ref, h, false); q != nil || err != nil {
+					return q, err
 				}
 			}
 		}
-		return nil
+		return nil, nil
 	}
 	if wfRef, st := cstMemberState(res.spec, "workflowTemplateRef"); st == cstUnique {
-		if q := buildQuery(wfRef, res.spec, true); q != nil {
-			return q
+		if q, err := buildQuery(wfRef, res.spec, true); q != nil || err != nil {
+			return q, err
 		}
 	}
-	if q := checkHooks(res.spec); q != nil {
-		return q
+	if q, err := checkHooks(res.spec); q != nil || err != nil {
+		return q, err
 	}
 	tmpls, tst := cstMemberState(res.spec, "templates")
 	if tst != cstUnique || tmpls.Kind() != yamlview.Sequence {
-		return nil
+		return nil, nil
 	}
 	for i := range tmpls.ElementCount() {
 		if ctx.Err() != nil {
-			return nil
+			return nil, nil
 		}
 		t := tmpls.ElementAt(i)
 		if t.Kind() != yamlview.Mapping || offset < t.Span().Start || offset > t.Span().End {
 			continue
 		}
-		if q := checkHooks(t); q != nil {
-			return q
+		if q, err := checkHooks(t); q != nil || err != nil {
+			return q, err
 		}
 		if steps, sst := cstMemberState(t, "steps"); sst == cstUnique && steps.Kind() == yamlview.Sequence {
 			for j := range steps.ElementCount() {
@@ -1076,12 +1469,12 @@ func cstExternalQuery(ctx context.Context, res cstResource, defaultNamespace, ta
 						continue
 					}
 					if ref, rst := cstMemberState(step, "templateRef"); rst == cstUnique {
-						if q := buildQuery(ref, step, false); q != nil {
-							return q
+						if q, err := buildQuery(ref, step, false); q != nil || err != nil {
+							return q, err
 						}
 					}
-					if q := checkHooks(step); q != nil {
-						return q
+					if q, err := checkHooks(step); q != nil || err != nil {
+						return q, err
 					}
 				}
 			}
@@ -1094,18 +1487,18 @@ func cstExternalQuery(ctx context.Context, res cstResource, defaultNamespace, ta
 						continue
 					}
 					if ref, rst := cstMemberState(task, "templateRef"); rst == cstUnique {
-						if q := buildQuery(ref, task, false); q != nil {
-							return q
+						if q, err := buildQuery(ref, task, false); q != nil || err != nil {
+							return q, err
 						}
 					}
-					if q := checkHooks(task); q != nil {
-						return q
+					if q, err := checkHooks(task); q != nil || err != nil {
+						return q, err
 					}
 				}
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // ResolveRecoveredExternalDefinitions resolves an ExternalRecoveryQuery against
@@ -1134,7 +1527,9 @@ func ResolveRecoveredExternalDefinitions(ctx context.Context, query *ExternalRec
 			return
 		}
 		for _, ct := range matchingTemplates(callee, tmplName) {
-			for _, in := range mn(ct.node, "inputs", query.ArgKind).Elements() {
+			items := mn(ct.node, "inputs", query.ArgKind)
+			for i := range items.ElementCount() {
+				in := items.ElementAt(i)
 				if mstr(in, "name") == query.ArgName {
 					addTarget(callee, member(in, "name"))
 				}

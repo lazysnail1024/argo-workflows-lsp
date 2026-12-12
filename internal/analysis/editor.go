@@ -1000,24 +1000,3 @@ func recoveryDocument(view yamlview.View, offset int) (yamlview.Document, bool) 
 	}
 	return yamlview.Document{}, false
 }
-func recoverySyntax(ctx context.Context, node yamlview.Node, originalEnd, depth int, visits *int) (int, bool) {
-	*visits++
-	if ctx.Err() != nil || *visits > 100000 || depth > 256 || node.Damaged() || node.Kind() == yamlview.Error || node.Kind() == yamlview.Alias || node.Span().End > originalEnd && node.Kind() == yamlview.Scalar {
-		return 0, false
-	}
-	flows, kids := pick(node.Span().End > originalEnd && node.Span().Start < originalEnd && (strings.HasPrefix(node.Raw(), "[") || strings.HasPrefix(node.Raw(), "{")), 1, 0), []yamlview.Node(nil)
-	for _, m := range node.Members() {
-		if stringValue(m.Key) == "<<" {
-			return 0, false
-		}
-		kids = append(kids, m.Key, m.Value)
-	}
-	for _, child := range append(kids, node.Elements()...) {
-		c, safe := recoverySyntax(ctx, child, originalEnd, depth+1, visits)
-		if !safe {
-			return 0, false
-		}
-		flows += c
-	}
-	return flows, true
-}
