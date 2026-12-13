@@ -194,6 +194,7 @@ Inv_WorkQueueLanesConsistent ==
 
 Inv_MembershipSafe ==
     /\ mem.finishedPass <= mem.pass
+    /\ mem.active => (mem.finishedPass = 0 /\ ~mem.finishedComplete)
     /\ (~mem.finishedComplete) =>
            \A p \in startedPasses, u \in URIs : ~MemMissing(mem, p, obsMap[u])
     /\ \A u \in URIs :

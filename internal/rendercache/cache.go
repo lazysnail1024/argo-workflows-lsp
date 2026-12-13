@@ -1,4 +1,23 @@
 // Package rendercache owns only the program's default rendered-artifact cache.
+//
+// Crash-recovery contract (aligned with spec/tla/HelmAndRenderCache.tla):
+//   - Automatically recoverable by Remove():
+//     1. Crash after syncing a verified sealed .write-<32hex> temp manifest in
+//        Seal() before atomic Rename to cache-manifest.json.
+//     2. Crash during Remove() after replaceManifest commits Deleting=true
+//        (whether an orphan verified .write-<32hex> temp manifest remains or
+//        some/all listed artifacts have already been unlinked), while
+//        cache-manifest.json itself remains intact and verified.
+//   - Intentionally fail-closed (List() reports Owned=false; Remove() refuses
+//     and preserves entries for manual inspection):
+//     1. Crash during Create() while staging a non-"chart-" .stage-<32hex>
+//        directory before atomic Rename to chart-<32hex>.
+//     2. Crash during Store.Write() before Seal() (unsealed manifest with no
+//        sealed temp manifest, or an artifact .write-<32hex> temp file whose
+//        bytes are not a verified owned manifest).
+//     3. Truncated or corrupted cache-manifest.json.
+//     4. Crash after unlinking cache-manifest.json right before final rmdir,
+//        leaving a manifest-less empty chart-<32hex> directory.
 package rendercache
 
 import (
@@ -80,7 +99,6 @@ type (
 		marker   fileState
 		files    []fileState
 		temps    []fileState
-		emptyDir bool
 	}
 )
 
@@ -232,21 +250,45 @@ func (n *namespace) close() error {
 func Create() (*Store, error) {
 	var ns *namespace
 	var root *os.Root
+	var info fs.FileInfo
 	var store *Store
+	var stageName string
+	staged := false
+	published := false
 	keep := false
 	defer func() {
 		if keep {
 			return
 		}
+		if staged && !published && ns != nil {
+			if root != nil {
+				if store != nil && store.marker.info != nil {
+					if _, err := verifyFile(root, store.marker.record, store.marker.info); err == nil {
+						_ = root.Remove(MarkerName)
+					}
+				}
+				_ = root.Close()
+				root = nil
+				if store != nil {
+					store.root = nil
+				}
+			}
+			if info != nil && ns.check() == nil && sameDirectory(ns.base, stageName, info) == nil {
+				_ = ns.base.Remove(stageName)
+			}
+		}
 		if store != nil {
-			store.Close()
+			if store.root != nil {
+				_ = store.root.Close()
+			}
+			_ = store.ns.close()
 			return
 		}
 		if root != nil {
-			root.Close()
+			_ = root.Close()
 		}
 		if ns != nil {
-			ns.close()
+			_ = ns.close()
 		}
 	}()
 	var err error
@@ -258,12 +300,17 @@ func Create() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	name := "chart-" + nonce
-	if err := ns.base.Mkdir(name, 0o700); err != nil {
+	stageNonce, err := randomNonce()
+	if err != nil {
 		return nil, err
 	}
-	var info fs.FileInfo
-	root, info, err = childRoot(ns.base, name, false)
+	name := "chart-" + nonce
+	stageName = ".stage-" + stageNonce
+	if err := ns.base.Mkdir(stageName, 0o700); err != nil {
+		return nil, err
+	}
+	staged = true
+	root, info, err = childRoot(ns.base, stageName, false)
 	if err != nil {
 		return nil, err
 	}
@@ -271,9 +318,9 @@ func Create() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(ns.directory, name)
+	finalDir := filepath.Join(ns.directory, name)
 	store = &Store{
-		Directory: dir,
+		Directory: filepath.Join(ns.directory, stageName),
 		ns:        ns,
 		root:      root,
 		info:      info,
@@ -282,7 +329,7 @@ func Create() (*Store, error) {
 			SchemaVersion:     1,
 			Product:           product,
 			Nonce:             nonce,
-			Directory:         dir,
+			Directory:         finalDir,
 			DirectoryIdentity: identity,
 			CreatedAt:         time.Now().UTC().Format(time.RFC3339Nano),
 			Files:             []File{},
@@ -294,6 +341,23 @@ func Create() (*Store, error) {
 	}
 	store.marker, err = store.writeFile(MarkerName, append(raw, '\n'), nil)
 	if err != nil {
+		return nil, err
+	}
+	if _, lErr := ns.base.Lstat(name); !errors.Is(lErr, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cache destination already exists: %s", name)
+	}
+	if err := store.check(); err != nil {
+		return nil, err
+	}
+	if err := ns.base.Rename(stageName, name); err != nil {
+		return nil, err
+	}
+	published = true
+	store.Directory = finalDir
+	if err := store.check(); err != nil {
+		return nil, err
+	}
+	if _, err := verifyFile(store.root, store.marker.record, store.marker.info); err != nil {
 		return nil, err
 	}
 	keep = true
@@ -705,15 +769,6 @@ func inspect(n *namespace, name string) (inspected, error) {
 	if err != nil {
 		return result, err
 	}
-	if len(entries) == 0 {
-		if err := cmp.Or(n.check(), sameDirectory(n.base, name, result.info)); err != nil {
-			return result, err
-		}
-		result.emptyDir = true
-		result.entry.Owned = true
-		keep = true
-		return result, nil
-	}
 	metadata, marker, err := readManifest(result.root)
 	if err != nil {
 		return result, err
@@ -842,22 +897,6 @@ func Remove(directory string) error {
 	defer value.root.Close()
 	checkPlacement := func() error {
 		return cmp.Or(n.check(), sameDirectory(n.base, name, value.info))
-	}
-	if value.emptyDir {
-		if err := checkPlacement(); err != nil {
-			return err
-		}
-		entries, e := namesIn(value.root, 1)
-		if e != nil || len(entries) != 0 {
-			return errors.New("cache directory changed during removal; unlisted entries were preserved")
-		}
-		if err := value.root.Close(); err != nil {
-			return err
-		}
-		if err := checkPlacement(); err != nil {
-			return err
-		}
-		return n.base.Remove(name)
 	}
 	if !value.metadata.Deleting {
 		deleting := value.metadata

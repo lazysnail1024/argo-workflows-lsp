@@ -467,6 +467,7 @@ func (s *session) helmQuery(m message) (bool, error) {
 	chartURIs := map[source.URI]bool{callerDoc.Snapshot.URI(): true}
 	chartBufDeps := map[source.URI]bufferProof{}
 	chartDiskDeps := map[string]diskFileProof{}
+	chartDiskDirs := map[string]diskDirProof{}
 
 	chart, cErr := workspace.NearestChart(name)
 	if cErr != nil {
@@ -485,7 +486,23 @@ func (s *session) helmQuery(m message) (bool, error) {
 				}
 				return nil
 			}
-			if e.IsDir() || e.Type()&fs.ModeSymlink != 0 || (filepath.Ext(p) != ".yaml" && filepath.Ext(p) != ".yml") {
+			if e.IsDir() {
+				if info, sErr := os.Lstat(p); sErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+					chartDiskDirs[p] = diskDirProof{exists: true, info: info, entries: map[string]fs.FileMode{}}
+				}
+				if p != tmplDir {
+					if parent, ok := chartDiskDirs[filepath.Dir(p)]; ok {
+						parent.entries[e.Name()] = e.Type()
+					}
+				}
+				return nil
+			}
+			if filepath.Ext(p) == ".yaml" || filepath.Ext(p) == ".yml" {
+				if parent, ok := chartDiskDirs[filepath.Dir(p)]; ok {
+					parent.entries[e.Name()] = e.Type()
+				}
+			}
+			if e.Type()&fs.ModeSymlink != 0 || (filepath.Ext(p) != ".yaml" && filepath.Ext(p) != ".yml") {
 				return nil
 			}
 			count++
@@ -591,23 +608,33 @@ func (s *session) helmQuery(m message) (bool, error) {
 			}
 			chartWS.Documents = []workspace.Document{callerDoc}
 			chartURIs = map[source.URI]bool{callerDoc.Snapshot.URI(): true}
+			chartDiskDeps = nil
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				chartDiskDirs = map[string]diskDirProof{tmplDir: {exists: false}}
+			} else {
+				chartDiskDirs = nil
+			}
 		}
 	}
 
 	chartResults := analysis.ExternalDefinitions(ctx, chartWS, uri, pos)
-	if len(chartBufDeps) > 0 || len(chartDiskDeps) > 0 {
-		s.proofs = append(s.proofs, catalogProof{buffers: chartBufDeps, diskFiles: chartDiskDeps})
+	if len(chartBufDeps) > 0 || len(chartDiskDeps) > 0 || len(chartDiskDirs) > 0 {
+		s.proofs = append(s.proofs, catalogProof{buffers: chartBufDeps, diskFiles: chartDiskDeps, diskDirs: chartDiskDirs})
 	}
 
 	var extResults []analysis.Location
 	if ctx.Err() == nil {
 		extDocs, extProofs, extErr := s.catalog.helmExternalDocuments(ctx, root, s.override, s.roots, header, callerDoc, s.buffers, chartURIs)
-		if extErr == nil && len(extDocs) > 0 {
-			s.proofs = append(s.proofs, extProofs...)
-			indexWS := header
-			indexWS.IncompleteScopes = map[string]bool{}
-			indexWS.Documents = append([]workspace.Document{callerDoc}, extDocs...)
-			extResults = analysis.ExternalDefinitions(ctx, indexWS, uri, pos)
+		if extErr == nil {
+			if len(extProofs) > 0 {
+				s.proofs = append(s.proofs, extProofs...)
+			}
+			if len(extDocs) > 0 {
+				indexWS := header
+				indexWS.IncompleteScopes = map[string]bool{}
+				indexWS.Documents = append([]workspace.Document{callerDoc}, extDocs...)
+				extResults = analysis.ExternalDefinitions(ctx, indexWS, uri, pos)
+			}
 		}
 	}
 

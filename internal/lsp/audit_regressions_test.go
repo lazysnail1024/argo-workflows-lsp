@@ -211,6 +211,232 @@ func TestAuditBug4HelmQueryUnavailableBufferAndDiskFence(t *testing.T) {
 	})
 }
 
+func TestAuditRound2Defect1HelmExternalProofsAndCatalogFences(t *testing.T) {
+	extTpl := strings.Join([]string{
+		"apiVersion: argoproj.io/v1alpha1",
+		"kind: WorkflowTemplate",
+		"metadata:",
+		"  name: ext-shared-tpl",
+		"  namespace: argo",
+		"spec:",
+		"  templates:",
+		"    - name: work",
+		"      container:",
+		"        image: alpine",
+		"",
+	}, "\n")
+	callerText := strings.Join([]string{
+		"apiVersion: argoproj.io/v1alpha1",
+		"kind: Workflow",
+		"metadata:",
+		"  name: {{ .Release.Name }}-wf",
+		"  namespace: argo",
+		"spec:",
+		"  entrypoint: main",
+		"  templates:",
+		"    - name: main",
+		"      steps:",
+		"        - - name: run",
+		"            templateRef:",
+		"              name: ext-shared-tpl",
+		"              template: work",
+		"",
+	}, "\n")
+	newDefWorker := func(s *session, callerURI string) (session, message) {
+		pos := helmPosAt(t, callerText, "template: work", len("template: "))
+		defMsg := message{
+			ID:     json.RawMessage("1"),
+			Method: "textDocument/definition",
+			Params: lmust(json.Marshal(M{
+				"textDocument": M{"uri": callerURI},
+				"position":     M{"line": pos.Line, "character": pos.Character},
+			})),
+		}
+		worker := *s
+		worker.ctx = timeoutL(t)
+		worker.out = &bytes.Buffer{}
+		worker.log = &bytes.Buffer{}
+		worker.method = defMsg.Method
+		worker.focus = callerURI
+		worker.proofs = nil
+		worker.buffers = maps.Clone(s.buffers)
+		return worker, defMsg
+	}
+
+	t.Run("non-chart unavailable sibling buffer recovered during helmQuery", func(t *testing.T) {
+		_, root, s := newReadyCatalog(t, "schemaVersion: 1\ntargetVersion: '3.6.0'\n")
+		writeURIL(t, root, "charts/biz/Chart.yaml", "apiVersion: v2\nname: biz\nversion: 0.1.0\n")
+		_, extURI := writeURIL(t, root, "ext/shared.yaml", extTpl)
+		_, callerURI := writeURIL(t, root, "charts/biz/templates/caller.yaml", callerText)
+
+		openDocL(t, &s, extURI, extTpl)
+		openDocL(t, &s, callerURI, callerText)
+		// Force non-chart sibling buffer into unavailable state (>5 MiB).
+		acceptL(t, &s, "textDocument/didChange", M{
+			"textDocument":   M{"uri": extURI, "version": 2},
+			"contentChanges": []M{{"text": strings.Repeat("x", 5*1024*1024+64)}},
+		})
+		assertL(t, s.buffers[extURI].unavailable != "", "expected non-chart extURI unavailable")
+		drainCatalog(t, s.catalog)
+
+		worker, defMsg := newDefWorker(&s, callerURI)
+		handled, err := worker.helmQuery(defMsg)
+		assertL(t, handled && err == nil, "helmQuery failed: handled=%v err=%v", handled, err)
+
+		// Concurrently recover non-chart sibling buffer via full-text didChange.
+		acceptL(t, &s, "textDocument/didChange", M{
+			"textDocument":   M{"uri": extURI, "version": 3},
+			"contentChanges": []M{{"text": extTpl}},
+		})
+		assertL(t, s.buffers[extURI].unavailable == "", "expected extURI recovered")
+		assertL(t, !s.proofsValid(worker.proofs), "proofsValid accepted stale empty helmQuery after non-chart unavailable sibling buffer recovered")
+	})
+
+	t.Run("rootReady zero definitions hit records scope generation proof", func(t *testing.T) {
+		_, root, s := newReadyCatalog(t, "schemaVersion: 1\ntargetVersion: '3.6.0'\n")
+		writeURIL(t, root, "charts/biz/Chart.yaml", "apiVersion: v2\nname: biz\nversion: 0.1.0\n")
+		_, callerURI := writeURIL(t, root, "charts/biz/templates/caller.yaml", callerText)
+		openDocL(t, &s, callerURI, callerText)
+		drainCatalog(t, s.catalog)
+
+		worker, defMsg := newDefWorker(&s, callerURI)
+		handled, err := worker.helmQuery(defMsg)
+		assertL(t, handled && err == nil, "helmQuery failed: handled=%v err=%v", handled, err)
+		assertL(t, s.proofsValid(worker.proofs), "expected proofs valid before new disk definition appears")
+
+		// Concurrently create and index a matching external WorkflowTemplate on disk.
+		_, extURI := writeURIL(t, root, "ext/shared.yaml", extTpl)
+		acceptL(t, &s, "workspace/didChangeWatchedFiles", M{"changes": []M{{"uri": extURI, "type": 1}}})
+		drainCatalog(t, s.catalog)
+		assertL(t, !s.proofsValid(worker.proofs), "proofsValid accepted stale 0-hit helmQuery after external WorkflowTemplate was indexed into scope")
+	})
+
+	t.Run("non-matching external open sibling buffer edited to match during helmQuery", func(t *testing.T) {
+		_, root, s := newReadyCatalog(t, "schemaVersion: 1\ntargetVersion: '3.6.0'\n")
+		writeURIL(t, root, "charts/biz/Chart.yaml", "apiVersion: v2\nname: biz\nversion: 0.1.0\n")
+		nonMatchText := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: unrelated\n"
+		_, extURI := writeURIL(t, root, "ext/shared.yaml", nonMatchText)
+		_, callerURI := writeURIL(t, root, "charts/biz/templates/caller.yaml", callerText)
+
+		openDocL(t, &s, extURI, nonMatchText)
+		openDocL(t, &s, callerURI, callerText)
+		// Put root into problem state so fallback open-buffer scan is the sole path.
+		s.catalog.locked(func() { s.catalog.roots[root].problem = "configuration pending" })
+
+		worker, defMsg := newDefWorker(&s, callerURI)
+		handled, err := worker.helmQuery(defMsg)
+		assertL(t, handled && err == nil, "helmQuery failed: handled=%v err=%v", handled, err)
+		assertL(t, s.proofsValid(worker.proofs), "expected proofs valid before sibling edit")
+
+		// Concurrently edit non-matching open sibling buffer to declare ext-shared-tpl.
+		acceptL(t, &s, "textDocument/didChange", M{
+			"textDocument":   M{"uri": extURI, "version": 2},
+			"contentChanges": []M{{"text": extTpl}},
+		})
+		assertL(t, !s.proofsValid(worker.proofs), "proofsValid accepted stale helmQuery after skipped non-matching open sibling buffer was edited to match")
+	})
+}
+
+func TestAuditRound2Defect2ChartTemplatesNewFileAndNonBlockingDiskProof(t *testing.T) {
+	callerText := strings.Join([]string{
+		"apiVersion: argoproj.io/v1alpha1",
+		"kind: Workflow",
+		"metadata:",
+		"  name: {{ .Release.Name }}-wf",
+		"  namespace: argo",
+		"spec:",
+		"  entrypoint: main",
+		"  templates:",
+		"    - name: main",
+		"      steps:",
+		"        - - name: run",
+		"            templateRef:",
+		"              name: newly-created-tpl",
+		"              template: work",
+		"",
+	}, "\n")
+	newTplText := strings.Join([]string{
+		"apiVersion: argoproj.io/v1alpha1",
+		"kind: WorkflowTemplate",
+		"metadata:",
+		"  name: newly-created-tpl",
+		"  namespace: argo",
+		"spec:",
+		"  templates:",
+		"    - name: work",
+		"      container:",
+		`        image: {{ .Values.image | default "alpine" | quote }}`,
+		"",
+	}, "\n")
+
+	t.Run("newly created template file in chart templates invalidates helmQuery proof", func(t *testing.T) {
+		_, root, s := newReadyCatalog(t, "schemaVersion: 1\ntargetVersion: '3.6.0'\n")
+		writeURIL(t, root, "charts/biz/Chart.yaml", "apiVersion: v2\nname: biz\nversion: 0.1.0\n")
+		_, callerURI := writeURIL(t, root, "charts/biz/templates/caller.yaml", callerText)
+		openDocL(t, &s, callerURI, callerText)
+		drainCatalog(t, s.catalog)
+
+		pos := helmPosAt(t, callerText, "template: work", len("template: "))
+		defMsg := message{
+			ID:     json.RawMessage("1"),
+			Method: "textDocument/definition",
+			Params: lmust(json.Marshal(M{
+				"textDocument": M{"uri": callerURI},
+				"position":     M{"line": pos.Line, "character": pos.Character},
+			})),
+		}
+		worker := s
+		worker.ctx = timeoutL(t)
+		worker.out = &bytes.Buffer{}
+		worker.log = &bytes.Buffer{}
+		worker.method = defMsg.Method
+		worker.focus = callerURI
+		worker.proofs = nil
+		worker.buffers = maps.Clone(s.buffers)
+
+		handled, err := worker.helmQuery(defMsg)
+		assertL(t, handled && err == nil, "helmQuery failed: handled=%v err=%v", handled, err)
+		assertL(t, s.proofsValid(worker.proofs), "expected proofs valid before creating new template file")
+
+		// Concurrently create a brand-new template YAML file in chart/templates/.
+		writeURIL(t, root, "charts/biz/templates/new-tpl.yaml", newTplText)
+		assertL(t, !s.proofsValid(worker.proofs), "proofsValid accepted stale helmQuery after brand-new template file created in chart/templates/")
+	})
+
+	t.Run("newly created subdirectory template in chart templates invalidates helmQuery proof", func(t *testing.T) {
+		_, root, s := newReadyCatalog(t, "schemaVersion: 1\ntargetVersion: '3.6.0'\n")
+		writeURIL(t, root, "charts/biz/Chart.yaml", "apiVersion: v2\nname: biz\nversion: 0.1.0\n")
+		_, callerURI := writeURIL(t, root, "charts/biz/templates/caller.yaml", callerText)
+		openDocL(t, &s, callerURI, callerText)
+		drainCatalog(t, s.catalog)
+
+		pos := helmPosAt(t, callerText, "template: work", len("template: "))
+		defMsg := message{
+			ID:     json.RawMessage("1"),
+			Method: "textDocument/definition",
+			Params: lmust(json.Marshal(M{
+				"textDocument": M{"uri": callerURI},
+				"position":     M{"line": pos.Line, "character": pos.Character},
+			})),
+		}
+		worker := s
+		worker.ctx = timeoutL(t)
+		worker.out = &bytes.Buffer{}
+		worker.log = &bytes.Buffer{}
+		worker.method = defMsg.Method
+		worker.focus = callerURI
+		worker.proofs = nil
+		worker.buffers = maps.Clone(s.buffers)
+
+		handled, err := worker.helmQuery(defMsg)
+		assertL(t, handled && err == nil, "helmQuery failed: handled=%v err=%v", handled, err)
+		assertL(t, s.proofsValid(worker.proofs), "expected proofs valid before creating subdir template")
+
+		writeURIL(t, root, "charts/biz/templates/sub/new-tpl.yaml", newTplText)
+		assertL(t, !s.proofsValid(worker.proofs), "proofsValid accepted stale helmQuery after new subdirectory template created in chart/templates/sub/")
+	})
+}
+
 func TestAuditBug5WorkspaceSymbolsPaginationAndProofCompleteness(t *testing.T) {
 	t.Run("addFile during pagination returns ErrQueryChanged", func(t *testing.T) {
 		c := symbolCatalog()

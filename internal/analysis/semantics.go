@@ -200,6 +200,181 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 			}
 		}
 	}
+	type tmplOutCacheEntry struct {
+		hasResult  bool
+		parameters map[string]bool
+		artifacts  map[string]bool
+	}
+	outCache := make(map[string]tmplOutCacheEntry, len(byName))
+	getOutInfo := func(name string, callee workflowValue) tmplOutCacheEntry {
+		if info, ok := outCache[name]; ok {
+			return info
+		}
+		outs := wm(callee, "outputs")
+		info := tmplOutCacheEntry{
+			hasResult:  wm(callee, "container").present || wm(callee, "script").present || wm(callee, "http").present,
+			parameters: namedInputs(outs, "parameters"),
+			artifacts:  namedInputs(outs, "artifacts"),
+		}
+		outCache[name] = info
+		return info
+	}
+
+	var inParams, inArts map[string]bool
+	var curReach, curCertain []uint64
+	var curTaskMap map[string][]workflowValue
+	var curStepMap map[string][]workflowValue
+	lookupTaskVis := func(string) ([]workflowValue, bool) { return nil, false }
+
+	var scan func(workflowValue, []string)
+	scan = func(node workflowValue, path []string) {
+		if refErr != nil || ctx.Err() != nil {
+			if refErr == nil {
+				refErr = ctx.Err()
+			}
+			return
+		}
+		if node.Kind() == yamlview.Scalar {
+			sv := wStr(node)
+			mode := renameFieldMode(path)
+			var refs []memberReference
+			var e error
+			switch {
+			case strings.Contains(sv, "{{"):
+				refs, e = scalarReferences(ctx, sv)
+			case mode == renameExpressionField && strings.TrimSpace(sv) != "":
+				refs, e = expressionReferences(ctx, sv)
+			case mode == renameVariableField && strings.TrimSpace(sv) != "":
+				trimmed := strings.TrimSpace(sv)
+				if after, expr := strings.CutPrefix(trimmed, "="); expr {
+					refs, e = expressionReferences(ctx, after)
+				} else {
+					refs = memberReferences(trimmed)
+				}
+			default:
+				return
+			}
+			if e != nil {
+				refErr = e
+				emit(ctx.Err() == nil, node, true, "WF_REFERENCE_INCOMPLETE", "Reference analysis incomplete: "+e.Error())
+				return
+			}
+			for _, ref := range refs {
+				p := ref.parts
+				if ref.dynamic {
+					switch p[0] {
+					case "inputs", "workflow", "tasks", "steps":
+						emit(true, node, true, "WF_DYNAMIC_REFERENCE", "dynamic member access is not statically resolved")
+					}
+				} else if p[0] == "inputs" {
+					if len(p) >= 3 {
+						var known map[string]bool
+						if p[1] == "parameters" {
+							known = inParams
+						} else if p[1] == "artifacts" {
+							known = inArts
+						}
+						if known != nil && !known[p[2]] {
+							emit(true, node, true, "WF_REFERENCE_SCOPE", "input is not declared: "+p[0]+"."+p[1]+"."+p[2])
+						}
+					}
+				} else if p[0] == "workflow" {
+					checkWFP(node, p)
+				} else if (p[0] == "tasks" || p[0] == "steps") && len(p) >= 3 {
+					var calls []workflowValue
+					var ok bool
+					if p[0] == "steps" {
+						calls, ok = curStepMap[p[1]]
+					} else {
+						calls, ok = lookupTaskVis(p[1])
+					}
+					if !ok {
+						emit(true, node, true, "WF_REFERENCE_SCOPE", p[0]+"."+p[1]+" is not visible in this context")
+					} else if len(calls) == 1 && p[2] == "outputs" && len(p) >= 4 && !wm(calls[0], "templateRef").present {
+						if name := wstr(calls[0], "template"); !strings.Contains(name, "{{") && len(byName[name]) == 1 {
+							info := getOutInfo(name, byName[name][0])
+							outK := p[3]
+							if outK == "result" && !info.hasResult {
+								emit(true, node, true, "WF_OUTPUT_MISSING", "callee does not expose outputs.result")
+							}
+							if len(p) >= 5 {
+								if outK == "parameters" && !info.parameters[p[4]] {
+									emit(true, node, true, "WF_OUTPUT_MISSING", "callee does not declare output parameters."+p[4])
+								} else if outK == "artifacts" && !info.artifacts[p[4]] {
+									emit(true, node, true, "WF_OUTPUT_MISSING", "callee does not declare output artifacts."+p[4])
+								}
+							}
+						}
+					}
+				}
+			}
+			return
+		}
+		p := path[:len(path):len(path)]
+		node.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
+			if refErr != nil {
+				return
+			}
+			if strings.Contains(k, "{{") {
+				key := workflowValue{k, node.node, "derived", true, node.shared}
+				if hasKey {
+					key.node, key.origin = kn, "exact"
+				}
+				refs, e := scalarReferences(ctx, k)
+				if e != nil {
+					refErr = e
+					return
+				}
+				for _, r := range refs {
+					if !r.dynamic {
+						checkWFP(key, r.parts)
+					}
+				}
+			}
+			scan(val, append(p, k))
+		})
+		node.forEachElement(func(c workflowValue) {
+			if refErr == nil {
+				scan(c, append(p, "*"))
+			}
+		})
+	}
+
+	scanHolder := func(holder workflowValue, basePath []string, withSelf func(func())) {
+		if holder.Kind() != yamlview.Mapping {
+			scan(holder, basePath)
+			return
+		}
+		bp := basePath[:len(basePath):len(basePath)]
+		holder.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
+			if refErr != nil {
+				return
+			}
+			if strings.Contains(k, "{{") {
+				key := workflowValue{k, holder.node, "derived", true, holder.shared}
+				if hasKey {
+					key.node, key.origin = kn, "exact"
+				}
+				refs, e := scalarReferences(ctx, k)
+				if e != nil {
+					refErr = e
+					return
+				}
+				for _, r := range refs {
+					if !r.dynamic {
+						checkWFP(key, r.parts)
+					}
+				}
+			}
+			nextPath := append(bp, k)
+			if k == "hooks" && withSelf != nil {
+				withSelf(func() { scan(val, nextPath) })
+				return
+			}
+			scan(val, nextPath)
+		})
+	}
+
 	for _, tmpl := range templates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -280,26 +455,6 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 			}
 		}
 		each(order, visit)
-		type tmplOutCacheEntry struct {
-			hasResult  bool
-			parameters map[string]bool
-			artifacts  map[string]bool
-		}
-		outCache := make(map[string]tmplOutCacheEntry, len(byName))
-		getOutInfo := func(name string, callee workflowValue) tmplOutCacheEntry {
-			if info, ok := outCache[name]; ok {
-				return info
-			}
-			outs := wm(callee, "outputs")
-			info := tmplOutCacheEntry{
-				hasResult:  wm(callee, "container").present || wm(callee, "script").present || wm(callee, "http").present,
-				parameters: namedInputs(outs, "parameters"),
-				artifacts:  namedInputs(outs, "artifacts"),
-			}
-			outCache[name] = info
-			return info
-		}
-
 		// Build compact integer IDs and bitsets for DAG task reachability.
 		taskNameID := make(map[string]int, len(taskNames))
 		idCalls := make([][]workflowValue, 0, len(taskNames))
@@ -312,11 +467,8 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 		numIDs := len(idCalls)
 		words := (numIDs + 63) / 64
 
-		var curReach, curCertain []uint64
-		var curTaskMap map[string][]workflowValue
-		var curStepMap map[string][]workflowValue
-
-		lookupTaskVis := func(name string) ([]workflowValue, bool) {
+		curReach, curCertain, curTaskMap, curStepMap = nil, nil, nil, nil
+		lookupTaskVis = func(name string) ([]workflowValue, bool) {
 			if curReach != nil {
 				id, ok := taskNameID[name]
 				if !ok {
@@ -339,156 +491,8 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 		}
 
 		in := wm(tmpl, "inputs")
-		inParams := namedInputs(in, "parameters")
-		inArts := namedInputs(in, "artifacts")
-		var scan func(workflowValue, []string)
-		scan = func(node workflowValue, path []string) {
-			if refErr != nil || ctx.Err() != nil {
-				if refErr == nil {
-					refErr = ctx.Err()
-				}
-				return
-			}
-			if node.Kind() == yamlview.Scalar {
-				sv := wStr(node)
-				mode := renameFieldMode(path)
-				var refs []memberReference
-				var e error
-				switch {
-				case strings.Contains(sv, "{{"):
-					refs, e = scalarReferences(ctx, sv)
-				case mode == renameExpressionField && strings.TrimSpace(sv) != "":
-					refs, e = expressionReferences(ctx, sv)
-				case mode == renameVariableField && strings.TrimSpace(sv) != "":
-					trimmed := strings.TrimSpace(sv)
-					if after, expr := strings.CutPrefix(trimmed, "="); expr {
-						refs, e = expressionReferences(ctx, after)
-					} else {
-						refs = memberReferences(trimmed)
-					}
-				default:
-					return
-				}
-				if e != nil {
-					refErr = e
-					emit(ctx.Err() == nil, node, true, "WF_REFERENCE_INCOMPLETE", "Reference analysis incomplete: "+e.Error())
-					return
-				}
-				for _, ref := range refs {
-					p := ref.parts
-					if ref.dynamic {
-						switch p[0] {
-						case "inputs", "workflow", "tasks", "steps":
-							emit(true, node, true, "WF_DYNAMIC_REFERENCE", "dynamic member access is not statically resolved")
-						}
-					} else if p[0] == "inputs" {
-						if len(p) >= 3 {
-							var known map[string]bool
-							if p[1] == "parameters" {
-								known = inParams
-							} else if p[1] == "artifacts" {
-								known = inArts
-							}
-							if known != nil && !known[p[2]] {
-								emit(true, node, true, "WF_REFERENCE_SCOPE", "input is not declared: "+p[0]+"."+p[1]+"."+p[2])
-							}
-						}
-					} else if p[0] == "workflow" {
-						checkWFP(node, p)
-					} else if (p[0] == "tasks" || p[0] == "steps") && len(p) >= 3 {
-						var calls []workflowValue
-						var ok bool
-						if p[0] == "steps" {
-							calls, ok = curStepMap[p[1]]
-						} else {
-							calls, ok = lookupTaskVis(p[1])
-						}
-						if !ok {
-							emit(true, node, true, "WF_REFERENCE_SCOPE", p[0]+"."+p[1]+" is not visible in this context")
-						} else if len(calls) == 1 && p[2] == "outputs" && len(p) >= 4 && !wm(calls[0], "templateRef").present {
-							if name := wstr(calls[0], "template"); !strings.Contains(name, "{{") && len(byName[name]) == 1 {
-								info := getOutInfo(name, byName[name][0])
-								outK := p[3]
-								if outK == "result" && !info.hasResult {
-									emit(true, node, true, "WF_OUTPUT_MISSING", "callee does not expose outputs.result")
-								}
-								if len(p) >= 5 {
-									if outK == "parameters" && !info.parameters[p[4]] {
-										emit(true, node, true, "WF_OUTPUT_MISSING", "callee does not declare output parameters."+p[4])
-									} else if outK == "artifacts" && !info.artifacts[p[4]] {
-										emit(true, node, true, "WF_OUTPUT_MISSING", "callee does not declare output artifacts."+p[4])
-									}
-								}
-							}
-						}
-					}
-				}
-				return
-			}
-			p := path[:len(path):len(path)]
-			node.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
-				if refErr != nil {
-					return
-				}
-				if strings.Contains(k, "{{") {
-					key := workflowValue{k, node.node, "derived", true, node.shared}
-					if hasKey {
-						key.node, key.origin = kn, "exact"
-					}
-					refs, e := scalarReferences(ctx, k)
-					if e != nil {
-						refErr = e
-						return
-					}
-					for _, r := range refs {
-						if !r.dynamic {
-							checkWFP(key, r.parts)
-						}
-					}
-				}
-				scan(val, append(p, k))
-			})
-			node.forEachElement(func(c workflowValue) {
-				if refErr == nil {
-					scan(c, append(p, "*"))
-				}
-			})
-		}
-
-		scanHolder := func(holder workflowValue, basePath []string, withSelf func(func())) {
-			if holder.Kind() != yamlview.Mapping {
-				scan(holder, basePath)
-				return
-			}
-			bp := basePath[:len(basePath):len(basePath)]
-			holder.forEachMember(func(k string, kn yamlview.Node, hasKey bool, val workflowValue) {
-				if refErr != nil {
-					return
-				}
-				if strings.Contains(k, "{{") {
-					key := workflowValue{k, holder.node, "derived", true, holder.shared}
-					if hasKey {
-						key.node, key.origin = kn, "exact"
-					}
-					refs, e := scalarReferences(ctx, k)
-					if e != nil {
-						refErr = e
-						return
-					}
-					for _, r := range refs {
-						if !r.dynamic {
-							checkWFP(key, r.parts)
-						}
-					}
-				}
-				nextPath := append(bp, k)
-				if k == "hooks" && withSelf != nil {
-					withSelf(func() { scan(val, nextPath) })
-					return
-				}
-				scan(val, nextPath)
-			})
-		}
+		inParams = namedInputs(in, "parameters")
+		inArts = namedInputs(in, "artifacts")
 
 		if len(tasks) > 0 {
 			if !reported && numIDs > 0 {
@@ -666,5 +670,38 @@ func analyzeLocalMulti(ctx context.Context, snapshot source.Snapshot, sourceRoot
 			}
 		})
 	}
+	inParams, inArts = nil, nil
+	curReach, curCertain, curTaskMap, curStepMap = nil, nil, nil, nil
+	lookupTaskVis = func(string) ([]workflowValue, bool) { return nil, false }
+	specBase := append([]string(nil), specPath...)
+	specBase = specBase[:len(specBase):len(specBase)]
+	spec.forEachMember(func(mName string, kn yamlview.Node, hasKey bool, mVal workflowValue) {
+		if refErr != nil || ctx.Err() != nil {
+			if refErr == nil {
+				refErr = ctx.Err()
+			}
+			return
+		}
+		if mName == "templates" {
+			return
+		}
+		if strings.Contains(mName, "{{") {
+			key := workflowValue{mName, spec.node, "derived", true, spec.shared}
+			if hasKey {
+				key.node, key.origin = kn, "exact"
+			}
+			refs, e := scalarReferences(ctx, mName)
+			if e != nil {
+				refErr = e
+				return
+			}
+			for _, r := range refs {
+				if !r.dynamic {
+					checkWFP(key, r.parts)
+				}
+			}
+		}
+		scan(mVal, append(specBase, mName))
+	})
 	return allDiags, cmp.Or(refErr, ctx.Err())
 }

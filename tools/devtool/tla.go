@@ -20,7 +20,7 @@ import (
 const (
 	tlaToolsVersion     = "1.8.0"
 	tlaToolsURL         = "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-	tlaToolsSHA256      = "f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a"
+	tlaToolsSHA256      = "60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f"
 	tlaCommunityVersion = "202612012002"
 	tlaCommunityURL     = "https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps.jar"
 	tlaCommunitySHA256  = "8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d"
@@ -361,7 +361,7 @@ func cmdVerifyTLA(args []string) {
 	traceDurationMs := int64(0)
 	if runTraces {
 		start := time.Now()
-		cmd := exec.Command("go", "test", "-mod=readonly", "-count=1", "-run", "^TestTLATrace", "./internal/lsp")
+		cmd := exec.Command("go", "test", "-mod=readonly", "-race", "-count=1", "-run", "^TestTLATrace", "./internal/lsp")
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(),
 			"ARGO_TLA_VERIFY=1",

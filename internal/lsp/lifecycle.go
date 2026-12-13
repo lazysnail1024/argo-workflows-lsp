@@ -90,11 +90,15 @@ func (c *catalog) Start(ctx context.Context) error {
 		c.discover()
 	}()
 	workers := max(2, min(8, runtime.GOMAXPROCS(0)))
-	for range workers {
+	if c.traceHook != nil && c.traceHook.workers > 0 {
+		workers = c.traceHook.workers
+	}
+	for i := range workers {
+		workerName := fmt.Sprintf("w%d", i+1)
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			c.worker()
+			c.workerLoop(workerName)
 		}()
 	}
 	return nil

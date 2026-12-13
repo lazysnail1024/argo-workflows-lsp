@@ -72,6 +72,13 @@ jobs:
       - name: Download and verify Go module dependencies
         shell: bash
         run: go mod download && go mod verify
+      - name: Cache SHA-256 pinned TLA+ tool JARs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            artifacts/tools/tla2tools.jar
+            artifacts/tools/CommunityModules-deps.jar
+          key: tla-tools-${{ hashFiles('tools/devtool/tla.go') }}
       - name: Install SHA-256 pinned tla2tools.jar and CommunityModules-deps.jar
         shell: bash
         run: go run -mod=readonly ./tools/devtool install-tla --output artifacts/tools

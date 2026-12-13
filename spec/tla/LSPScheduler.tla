@@ -74,7 +74,8 @@ ReadOnlyMethod(m) == m \in {"hover", "definition", "helmDefinition"}
 EditMethod(m) == m \in {"rename", "codeAction", "codeActionResolve"}
 LaneFor(m) == IF m = "hover" THEN 0 ELSE 1
 
-EmptyBuf == [opened |-> FALSE, rev |-> 0, version |-> 0, content |-> 0, unavailable |-> FALSE]
+EmptyBuf == [opened |-> FALSE, rev |-> 0, version |-> 0, content |-> 0, unavailable |-> FALSE, openEpoch |-> 0]
+InitDiag == [epoch |-> 0, rev |-> 0, version |-> 0, content |-> 0, local |-> FALSE]
 NoAction == [id |-> 0, uri |-> NoURI, version |-> 0, rev |-> 0, content |-> 0]
 NoReq == [
     id |-> 0, method |-> "", epoch |-> 0,
@@ -105,6 +106,7 @@ IdleBGWorker == [
     phase |-> "Idle",       \* "Idle" | "Running" | "Finishing"
     epoch |-> 0,
     snapBufs |-> [u \in URIs |-> EmptyBuf],
+    localSnap |-> FALSE,    \* Snapshot of ~rootReady when worker computed res.local
     todo |-> {},
     canceled |-> FALSE
 ]
@@ -170,8 +172,8 @@ AbortAfterInput(nextEp, nextBufs, nextRInEp) ==
     ]
 
 InitBufFor(mode) ==
-    CASE mode = "open"        -> [opened |-> TRUE, rev |-> 1, version |-> 1, content |-> 1, unavailable |-> FALSE]
-      [] mode = "unavailable" -> [opened |-> TRUE, rev |-> 0, version |-> 1, content |-> 0, unavailable |-> TRUE]
+    CASE mode = "open"        -> [opened |-> TRUE, rev |-> 1, version |-> 1, content |-> 1, unavailable |-> FALSE, openEpoch |-> 1]
+      [] mode = "unavailable" -> [opened |-> TRUE, rev |-> 0, version |-> 1, content |-> 0, unavailable |-> TRUE, openEpoch |-> 1]
       [] OTHER                -> EmptyBuf
 
 Init ==
@@ -199,7 +201,7 @@ Init ==
     /\ bgW = IdleBGWorker
     /\ nextReqID = 1
     /\ responses = [id \in 1..MaxReqID |-> [count |-> 0, lastKind |-> "", lastCode |-> 0]]
-    /\ lastDiag = [u \in URIs |-> [version |-> 0, content |-> 0, local |-> FALSE]]
+    /\ lastDiag = [u \in URIs |-> InitDiag]
 
 (***************************************************************************)
 (* 1. Incoming Editor & Disk Mutations                                     *)
@@ -213,7 +215,8 @@ AcceptOpen(u, c, overBudget) ==
     /\ LET nextEp == sEpoch + 1
            newRev == IF overBudget THEN 0 ELSE nextRev
            nextBuf == [opened |-> TRUE, rev |-> newRev, version |-> 1,
-                       content |-> IF overBudget THEN 0 ELSE c, unavailable |-> overBudget]
+                       content |-> IF overBudget THEN 0 ELSE c, unavailable |-> overBudget,
+                       openEpoch |-> nextEp]
            nextBufs == [sBuffers EXCEPT ![u] = nextBuf]
            ab == AbortAfterInput(nextEp, nextBufs, rootInputEpoch)
        IN /\ sEpoch' = nextEp
@@ -266,14 +269,18 @@ AcceptChange(u, c, whole, overBudget) ==
            refused == overBudget \/ (~whole /\ b.unavailable)
            nextBuf == IF refused
                       THEN [b EXCEPT !.version = nextVer, !.unavailable = TRUE]
-                      ELSE [opened |-> TRUE, rev |-> nextRev, version |-> nextVer, content |-> c, unavailable |-> FALSE]
+                      ELSE [opened |-> TRUE, rev |-> nextRev, version |-> nextVer, content |-> c,
+                            unavailable |-> FALSE, openEpoch |-> b.openEpoch]
            nextBufs == [sBuffers EXCEPT ![u] = nextBuf]
            ab == AbortAfterInput(nextEp, nextBufs, rootInputEpoch)
        IN /\ (refused \/ b.unavailable \/ b.content # c)
           /\ sEpoch' = nextEp
           /\ sBuffers' = nextBufs
           /\ nextRev' = IF refused THEN nextRev ELSE nextRev + 1
-          /\ sActions' = {a \in sActions : a.uri # u}
+          \* Faithful to handlers.go: refuseBuffer deletes s.actions for u, while
+          \* commitBuffer retains s.actions and actions.go:189 rejects stale tokens
+          \* via docVersion/revision mismatch.
+          /\ sActions' = IF refused THEN {a \in sActions : a.uri # u} ELSE sActions
           /\ catStamp' = [catStamp EXCEPT ![u] = @ + 1]
           /\ catHash' = IF refused THEN catHash ELSE [catHash EXCEPT ![u] = c]
           /\ cleared' = {}
@@ -340,6 +347,19 @@ AcceptConfigChange ==
           /\ responses' = ab.responses
           /\ UNCHANGED <<sShutdown, sBuffers, nextRev, diskContent, sActions, nextActID,
                          catStamp, catHash, catAwaiting, catPubs, bgRun, nextReqID, lastDiag>>
+
+(* Background catalog readiness completes without bumping sEpoch (scheduler.go:801-820) *)
+CatalogBecomeReady ==
+    /\ ~sShutdown
+    /\ ~rootReady
+    /\ LET wakeURIs == {u \in URIs : sBuffers[u].opened /\ catAwaiting[u]} IN
+       /\ rootReady' = TRUE
+       /\ sPending' = sPending \cup wakeURIs
+       /\ catAwaiting' = [u \in URIs |-> FALSE]
+       /\ due' = IF wakeURIs # {} THEN TRUE ELSE due
+       /\ UNCHANGED <<sEpoch, sShutdown, sBuffers, nextRev, diskContent, sActions, nextActID,
+                      cleared, rootEpoch, rootInputEpoch, catStamp, catHash, catPubs,
+                      lanes, laneW, bgRun, bgW, nextReqID, responses, lastDiag>>
 
 AcceptShutdown ==
     /\ ~sShutdown
@@ -569,22 +589,27 @@ LaunchBG ==
     /\ due
     /\ bgRun' = TRUE
     /\ due' = FALSE
-    /\ bgW' = [phase |-> "Running", epoch |-> sEpoch, snapBufs |-> sBuffers, todo |-> sPending, canceled |-> FALSE]
+    /\ bgW' = [phase |-> "Running", epoch |-> sEpoch, snapBufs |-> sBuffers, localSnap |-> ~rootReady, todo |-> sPending, canceled |-> FALSE]
     /\ UNCHANGED <<sEpoch, sShutdown, sBuffers, nextRev, diskContent, sActions, nextActID,
                    sPending, cleared, rootEpoch, rootInputEpoch, rootReady, catStamp, catHash,
                    catAwaiting, catPubs, lanes, laneW, nextReqID, responses, lastDiag>>
 
+(* scheduler.go:676-684: compare worker's snapshotted res.local (bgW.localSnap)
+   against live rootReady at delivery time so keep = accept /\ localPub /\ rootReady
+   can legitimately fire when catalog becomes ready during local publication. *)
 BGEmitURI(u) ==
     /\ bgRun
     /\ bgW.phase = "Running"
     /\ u \in bgW.todo
-    /\ LET localPub == ~rootReady
+    /\ LET localPub == bgW.localSnap
            accept == (~sShutdown) /\ (bgW.epoch = sEpoch)
            keep == accept /\ localPub /\ rootReady
            nextPending == IF accept /\ ~keep THEN sPending \ {u} ELSE sPending
            nextAwait == IF accept THEN [catAwaiting EXCEPT ![u] = localPub /\ ~rootReady] ELSE catAwaiting
            nextDiag == IF accept
-                       THEN [lastDiag EXCEPT ![u] = [version |-> bgW.snapBufs[u].version, content |-> bgW.snapBufs[u].content, local |-> localPub]]
+                       THEN [lastDiag EXCEPT ![u] = [epoch |-> bgW.epoch, rev |-> bgW.snapBufs[u].rev,
+                                                     version |-> bgW.snapBufs[u].version,
+                                                     content |-> bgW.snapBufs[u].content, local |-> localPub]]
                        ELSE lastDiag
            rem == bgW.todo \ {u}
        IN /\ sPending' = nextPending
@@ -611,12 +636,14 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E u \in URIs, c \in Contents, ob \in BOOLEAN : AcceptOpen(u, c, ob)
+    \/ \E u \in URIs, c \in Contents, ob \in BOOLEAN : (~ob \/ c = 1) /\ AcceptOpen(u, c, ob)
     \/ \E u \in URIs : AcceptEmptyChange(u)
-    \/ \E u \in URIs, c \in Contents, wh \in BOOLEAN, ob \in BOOLEAN : AcceptChange(u, c, wh, ob)
+    \/ \E u \in URIs, c \in Contents, wh \in BOOLEAN, ob \in BOOLEAN :
+           ((ob \/ (~wh /\ sBuffers[u].unavailable)) => c = 1) /\ AcceptChange(u, c, wh, ob)
     \/ \E u \in URIs : AcceptClose(u)
     \/ \E u \in URIs, c \in Contents : DiskModify(u, c)
     \/ AcceptConfigChange
+    \/ CatalogBecomeReady
     \/ AcceptShutdown
     \/ \E m \in Methods, u \in URIs : EnqueueRequest(m, u)
     \/ \E l \in {0, 1} : CancelActiveRequest(l)
@@ -638,9 +665,14 @@ Spec == Init /\ [][Next]_vars
 Inv_SingleResponsePerRequest ==
     \A id \in 1..MaxReqID : responses[id].count <= 1
 
-(* 2. Last published diagnostic never has a version newer than current open buffer *)
+(* 2. Published diagnostics are monotonic in epoch, revision, and within-session version *)
 Inv_DiagnosticVersionMonotonic ==
-    \A u \in URIs : sBuffers[u].opened => (lastDiag[u].version <= sBuffers[u].version)
+    \A u \in URIs :
+        /\ lastDiag[u].epoch <= sEpoch
+        /\ (sBuffers[u].opened /\ lastDiag[u].epoch >= sBuffers[u].openEpoch) =>
+               (lastDiag[u].version <= sBuffers[u].version)
+        /\ (sBuffers[u].opened /\ ~sBuffers[u].unavailable) =>
+               (lastDiag[u].rev <= sBuffers[u].rev)
 
 (* 3. No pendingAction survives buffer close or unavailable refusal *)
 Inv_ClosedBufferHasNoPendingActions ==
