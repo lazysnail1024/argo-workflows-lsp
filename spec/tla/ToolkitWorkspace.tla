@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Layer 0 contract specification for k8s-crd-toolkit/workspace            *)
 (* Aligned directly with upstream workspace/documents.go, workqueue.go,    *)
-(* and membership.go (v0.0.1-alpha.7):                                     *)
+(* and membership.go (v0.0.1):                                            *)
 (*   - Documents uses a single monotonic `serial` allocated in Open,       *)
 (*     Change, and BeginRead; PublishRead reuses ticket.read as revision.  *)
 (*   - WorkQueue models ready vs overflow lanes, readyCapacity displacement*)
