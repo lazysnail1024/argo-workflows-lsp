@@ -47,7 +47,7 @@ MC_Spec == MC_Init /\ [][MC_Next]_vars
 \* Separate BG diagnostic publication exploration (nextReqID = 1) from
 \* dual-lane request exploration (~bgRun /\ lastDiag = InitLastDiag) since
 \* BG publication and request lanes share only coordinator epoch/buffers/rootReady,
-\* all of which mutate freely up to MaxEpoch = 4 in both slices.
+\* all of which mutate freely up to MC_MaxEpoch = 3 in both slices.
 StateConstraint ==
     /\ nextRev <= 4
     /\ nextActID <= 2
