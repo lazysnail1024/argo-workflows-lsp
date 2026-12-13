@@ -1,6 +1,6 @@
 ---------------------------- MODULE ToolkitIndex ----------------------------
 (***************************************************************************)
-(* Layer 0 contract specification for k8s-crd-toolkit/index (v0.0.1-alpha.7)*)
+(* Layer 0 contract specification for k8s-crd-toolkit/index (v0.0.1) *)
 (* Aligned directly with upstream index/index.go:                          *)
 (*   - Begin/Commit/Reuse/Remove tickets, pending hiding, scope migrations *)
 (*   - Files, Symbols, References (uses), and Bytes (strings) limits       *)
